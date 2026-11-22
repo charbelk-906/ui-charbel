@@ -1,5 +1,6 @@
 package com.example.myapplication
 
+import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.ui.text.input.ImeAction
@@ -25,6 +26,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.rememberScrollState
@@ -73,6 +75,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -101,10 +104,13 @@ class MainActivity : ComponentActivity() {
         ServerConfig.load(this)
         BackendSession.load(this)
         AccessibilityPrefs.load(this)
+        UnitPrefs.load(this)
+        NavPrefs.load(this)
+        TripStore.load(this)
         setContent { MaterialTheme(colorScheme = lightColorScheme(primary = Blue)) { AirportApp() } }
     }
 }
-private enum class Page { Welcome, Login, Register, Home, Places, Navigation, Technician, LiveSignals, BeaconTest, Profile, Restoring }
+private enum class Page { Welcome, Login, Register, Home, Places, Navigation, Technician, LiveSignals, BeaconTest, Profile, Restoring, Guide, Trip }
 private enum class AccountType { User, Administrator }
 private enum class PlaceType(val label: String, val icon: ImageVector, val color: Color) {
     Gate("Gates", Icons.Default.Flight, Blue),
@@ -172,7 +178,8 @@ private fun AirportApp() {
         page = when (page) {
             Page.BeaconTest -> Page.Home
             Page.Navigation -> Page.Places
-            Page.Places, Page.LiveSignals, Page.Profile -> Page.Home
+            Page.Guide -> Page.Navigation
+            Page.Places, Page.LiveSignals, Page.Profile, Page.Trip -> Page.Home
             Page.Home, Page.Technician -> { signOut(); Page.Welcome }
             Page.Register -> Page.Login
             Page.Login -> Page.Welcome
@@ -183,7 +190,7 @@ private fun AirportApp() {
     val tabIndex = when (page) {
         Page.Home -> 0
         Page.Places -> 1
-        Page.LiveSignals -> 2
+        Page.Trip -> 2
         Page.Profile -> 3
         else -> -1
     }
@@ -195,7 +202,7 @@ private fun AirportApp() {
                 selected = tabIndex,
                 onHome = { page = Page.Home },
                 onSearch = { searchCategory = PlaceCategory.All; page = Page.Places },
-                onLive = { page = Page.LiveSignals },
+                onLive = { page = Page.Trip },
                 onProfile = { page = Page.Profile }
             )
         }
@@ -234,7 +241,9 @@ private fun AirportApp() {
                     onLiveSignals = { page = Page.LiveSignals },
                     onBeacon = { selectedBeaconId = it.id; page = Page.BeaconTest },
                     onProfile = { page = Page.Profile },
-                    onQuick = { searchCategory = it; page = Page.Places }
+                    onQuick = { searchCategory = it; page = Page.Places },
+                    onGate = { selectedDestination = it; destination = it.name; page = Page.Guide },
+                    onPlace = { selectedDestination = it; destination = it.name; page = Page.Navigation }
                 )
                 Page.Places -> DestinationSearchScreen(searchCategory, onBack = { page = Page.Home }) {
                     selectedDestination = it
@@ -250,9 +259,14 @@ private fun AirportApp() {
                     onBack = { page = Page.Home }
                 )
                 Page.LiveSignals -> LiveBeaconScreen(onBack = { page = Page.Home })
+                Page.Trip -> TripScreen(
+                    onOpen = { selectedDestination = it; destination = it.name; page = Page.Navigation },
+                    onGuide = { selectedDestination = it; destination = it.name; page = Page.Guide }
+                )
                 Page.Profile -> ProfileScreen(onBack = { page = Page.Home }, onSignOut = { signOut() })
                 Page.Technician -> TechnicianScreen(onSignOut = { signOut() })
-                Page.Navigation -> DestinationScreen(selectedDestination, onBack = { page = Page.Places })
+                Page.Navigation -> DestinationScreen(selectedDestination, onBack = { page = Page.Places }, onStart = { page = Page.Guide })
+                Page.Guide -> GuideScreen(selectedDestination, onBack = { page = Page.Navigation }, onDone = { page = Page.Home })
             }
         }
     }
@@ -307,10 +321,6 @@ private fun WelcomeScreen(onStart: () -> Unit, onSignIn: () -> Unit) {
             Button(onStart, Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(16.dp)) {
                 Text("Get Started", fontSize = 17.sp); Spacer(Modifier.width(12.dp)); Icon(Icons.Default.ArrowForward, null)
             }
-            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Already have an account?", color = Muted, textAlign = TextAlign.Center)
-                TextButton(onSignIn) { Text("Sign In") }
-            }
         }
     }
 }
@@ -326,8 +336,13 @@ private fun WelcomeFeature(icon: ImageVector, title: String, detail: String) {
 
 @Composable
 private fun LoginScreen(type: AccountType, onType: (AccountType) -> Unit, onSignIn: () -> Unit, onRegister: () -> Unit, initialEmail: String, notice: String) {
-    var email by remember(initialEmail) { mutableStateOf(initialEmail) }
-    var password by remember { mutableStateOf("") }
+    val loginContext = LocalContext.current
+    val remembered = remember { SavedLogin.load(loginContext) }
+    val useSaved = remembered != null && (initialEmail.isBlank() || initialEmail.equals(remembered.first, ignoreCase = true))
+    var email by remember(initialEmail) { mutableStateOf(if (useSaved) remembered!!.first else initialEmail) }
+    var password by remember { mutableStateOf(if (useSaved) remembered!!.second else "") }
+    var rememberMe by remember { mutableStateOf(remembered != null) }
+    LaunchedEffect(Unit) { if (useSaved && remembered!!.third && type != AccountType.Administrator) onType(AccountType.Administrator) }
     var visible by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var loginError by remember { mutableStateOf<String?>(null) }
@@ -355,6 +370,8 @@ private fun LoginScreen(type: AccountType, onType: (AccountType) -> Unit, onSign
                 BackendSession.email = email.trim()
                 BackendSession.technician = type == AccountType.Administrator
                 BackendSession.save(context)
+                if (rememberMe) SavedLogin.save(context, email.trim(), password, type == AccountType.Administrator)
+                else SavedLogin.clear(context)
                 password = ""
                 onSignIn()
             } catch (e: CancellationException) {
@@ -405,6 +422,13 @@ private fun LoginScreen(type: AccountType, onType: (AccountType) -> Unit, onSign
             AirportField(password, { password = it }, "Password", Icons.Outlined.Lock, KeyboardType.Password, {
                 IconButton({ visible = !visible }) { Icon(if (visible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, "Show password") }
             }, if (visible) VisualTransformation.None else PasswordVisualTransformation())
+            Row(
+                Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(10.dp)).clickable { rememberMe = !rememberMe },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(checked = rememberMe, onCheckedChange = { rememberMe = it })
+                Text("Remember me", color = Ink)
+            }
 
             if (notice.isNotBlank()) Text(notice, color = if (notice.startsWith("Account created")) Green else Color(0xFFB36528),
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp))
@@ -493,6 +517,2423 @@ private fun AirportField(
         )
     )
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Turn-by-turn guidance: compass, walking detection, turn & wrong-way tracking
+// ═══════════════════════════════════════════════════════════════════════════
+
+private fun normDeg(a: Double): Double { var x = a % 360.0; if (x < 0) x += 360.0; return x }
+
+// Signed difference target − current in −180..180 (positive = target is to the right)
+private fun relDeg(target: Double, current: Double): Double {
+    var d = normDeg(target - current); if (d > 180.0) d -= 360.0; return d
+}
+
+// Map vector (dx, dy) in metres -> compass bearing, given the bearing of the map's +x axis.
+// Default map frame: y is to the LEFT of x (standard maths axes). "mirrored" flips that.
+private fun mapToBearing(dx: Double, dy: Double, mapHeading: Double, mirrored: Boolean): Double {
+    val angle = Math.toDegrees(kotlin.math.atan2(if (mirrored) -dy else dy, dx))
+    return normDeg(mapHeading - angle)
+}
+
+// Compass bearing -> unit vector in map coordinates (inverse of mapToBearing)
+private fun bearingToMap(bearing: Double, mapHeading: Double, mirrored: Boolean): Pair<Double, Double> {
+    val a = Math.toRadians(mapHeading - bearing)
+    val dy = kotlin.math.sin(a)
+    return kotlin.math.cos(a) to (if (mirrored) -dy else dy)
+}
+
+private fun segBearing(a: RoutingNode, b: RoutingNode, mirrored: Boolean) =
+    mapToBearing(b.x - a.x, b.y - a.y, 0.0, mirrored)
+
+// Saved per floor: which compass direction the map's +x axis points to.
+private object MapHeading {
+    private const val PREFS = "airnav_map_heading"
+    private fun p(c: android.content.Context) = c.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+    fun heading(c: android.content.Context, floorId: Long): Double? =
+        p(c).getFloat("heading_$floorId", -1f).takeIf { it >= 0f }?.toDouble()
+    fun mirrored(c: android.content.Context, floorId: Long): Boolean = p(c).getBoolean("mirror_$floorId", false)
+    fun save(c: android.content.Context, floorId: Long, heading: Double, mirrored: Boolean) {
+        p(c).edit().putFloat("heading_$floorId", heading.toFloat()).putBoolean("mirror_$floorId", mirrored).apply()
+    }
+    fun clear(c: android.content.Context, floorId: Long) {
+        p(c).edit().remove("heading_$floorId").remove("mirror_$floorId").apply()
+    }
+    fun clearAll(c: android.content.Context) { p(c).edit().clear().apply() }
+}
+
+// Phone sensors, all used together when the phone has them:
+//  • heading  = gyroscope (smooth, fast) continuously corrected by the compass
+//               (rotation-vector sensor, or magnetometer + accelerometer)
+//  • steps    = hardware step detector, or step peaks from the accelerometer
+//  • walking  = steps + linear acceleration (motion without gravity)
+//  • floors   = barometer (air pressure changes ≈ 0.12 hPa per metre)
+private class MotionTracker(context: android.content.Context) : android.hardware.SensorEventListener {
+    private val appContext = context.applicationContext
+    private val sm = context.getSystemService(android.content.Context.SENSOR_SERVICE) as android.hardware.SensorManager
+    private fun sensor(type: Int) = sm.getDefaultSensor(type)
+    private val rotVec = sensor(android.hardware.Sensor.TYPE_ROTATION_VECTOR)
+        ?: sensor(android.hardware.Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR)
+    private val magnet = sensor(android.hardware.Sensor.TYPE_MAGNETIC_FIELD)
+    private val accel = sensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
+    private val gyro = sensor(android.hardware.Sensor.TYPE_GYROSCOPE)
+    private val gravitySensor = sensor(android.hardware.Sensor.TYPE_GRAVITY)
+    private val linear = sensor(android.hardware.Sensor.TYPE_LINEAR_ACCELERATION)
+    private val stepDetector = sensor(android.hardware.Sensor.TYPE_STEP_DETECTOR)
+    private val barometer = sensor(android.hardware.Sensor.TYPE_PRESSURE)
+
+    private val useMagnet = rotVec == null && magnet != null && accel != null
+    private val hasAbsolute = rotVec != null || useMagnet
+    val hasCompass = hasAbsolute || gyro != null
+    val relativeOnly = !hasAbsolute && gyro != null          // turns are right, but there is no real north
+
+    // What this phone has (shown in Profile → Motion sensors)
+    val sensors: List<Pair<String, Boolean>> = listOf(
+        "Accelerometer" to (accel != null),
+        "Gyroscope" to (gyro != null),
+        "Magnetometer (compass)" to (magnet != null),
+        "Rotation sensor" to (rotVec != null),
+        "Gravity sensor" to (gravitySensor != null),
+        "Linear acceleration" to (linear != null),
+        "Step detector" to (stepDetector != null),
+        "Barometer (floors)" to (barometer != null)
+    )
+    val sensorSummary: String = sensors.joinToString(" · ") { (n, ok) -> "${n.substringBefore(" (")} ${if (ok) "✓" else "✗"}" }
+    val headingSource: String = when {
+        hasAbsolute && gyro != null -> "Compass + gyroscope"
+        rotVec != null -> "Rotation sensor"
+        useMagnet -> "Magnetometer"
+        gyro != null -> "Gyroscope only (no north)"
+        else -> "None"
+    }
+    var stepSource by mutableStateOf("Accelerometer")
+        private set
+
+    var heading by mutableStateOf<Double?>(null)     // degrees clockwise from north
+        private set
+    var lowAccuracy by mutableStateOf(false)
+        private set
+    var walking by mutableStateOf(false)
+        private set
+    var turnSign by mutableStateOf(0)                 // -1 left, +1 right, 2 turned around
+        private set
+    var turnAt by mutableStateOf(0L)                  // elapsedRealtime of the last detected turn
+        private set
+    var steps by mutableStateOf(0)                    // steps since start()
+        private set
+    var altitudeChange by mutableStateOf<Double?>(null)   // metres up (+) / down (−) since start(), from the barometer
+        private set
+
+    private var running = false
+    private val matrix = FloatArray(9)
+    private val remapped = FloatArray(9)
+    private val orientation = FloatArray(3)
+    private val gravity = FloatArray(3)
+    private val geomag = FloatArray(3)
+    private var hasGravity = false
+    private var hasGeomag = false
+    private var fused: Double? = null                 // the fused heading
+    private var upright: Boolean? = null
+    private var lastGyroNs = 0L
+    private var lastPublish = 0L
+    private val history = ArrayDeque<Pair<Long, Double>>()
+    private var motion = 0.0
+    private var lastMovingAt = 0L
+    private var lastStepAt = 0L
+    // software step detector
+    private var accMag = 9.81
+    private var armed = true
+    private var hwSteps = false
+    // barometer
+    private var p0: Double? = null
+    private var pSum = 0.0
+    private var pCount = 0
+    private var altSmooth = 0.0
+
+    fun start() {
+        if (running) return
+        running = true
+        val rate = android.hardware.SensorManager.SENSOR_DELAY_GAME
+        rotVec?.let { sm.registerListener(this, it, rate) }
+        if (useMagnet) magnet?.let { sm.registerListener(this, it, rate) }
+        accel?.let { sm.registerListener(this, it, rate) }
+        gyro?.let { sm.registerListener(this, it, rate) }
+        gravitySensor?.let { sm.registerListener(this, it, rate) }
+        linear?.let { sm.registerListener(this, it, rate) }
+        barometer?.let { sm.registerListener(this, it, android.hardware.SensorManager.SENSOR_DELAY_NORMAL) }
+        // Hardware step detector needs the "Physical activity" permission on Android 10+
+        val allowed = Build.VERSION.SDK_INT < 29 ||
+                appContext.checkSelfPermission(android.Manifest.permission.ACTIVITY_RECOGNITION) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        hwSteps = stepDetector != null && allowed && sm.registerListener(this, stepDetector, rate)
+        stepSource = if (hwSteps) "Step detector" else "Accelerometer"
+        steps = 0; p0 = null; pSum = 0.0; pCount = 0; altitudeChange = null
+        lastGyroNs = 0L; upright = null
+    }
+
+    fun stop() {
+        if (!running) return
+        running = false
+        sm.unregisterListener(this)
+        walking = false
+    }
+
+    fun restart() { stop(); start() }
+
+    override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {
+        if (useMagnet && sensor?.type == android.hardware.Sensor.TYPE_MAGNETIC_FIELD)
+            lowAccuracy = accuracy <= android.hardware.SensorManager.SENSOR_STATUS_ACCURACY_LOW
+    }
+
+    private fun countStep(now: Long) {
+        steps += 1
+        lastStepAt = now
+        lastMovingAt = now
+    }
+
+    override fun onSensorChanged(e: android.hardware.SensorEvent) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        when (e.sensor.type) {
+            android.hardware.Sensor.TYPE_STEP_DETECTOR -> { countStep(now); updateWalking(now); return }
+
+            android.hardware.Sensor.TYPE_PRESSURE -> {
+                val p = e.values[0].toDouble()
+                if (p0 == null) {
+                    pSum += p; pCount++
+                    if (pCount >= 8) { p0 = pSum / pCount; altSmooth = 0.0 }
+                } else {
+                    val alt = android.hardware.SensorManager.getAltitude(p0!!.toFloat(), p.toFloat()).toDouble()
+                    altSmooth = altSmooth * 0.9 + alt * 0.1
+                    altitudeChange = altSmooth
+                }
+                return
+            }
+
+            android.hardware.Sensor.TYPE_LINEAR_ACCELERATION -> {
+                val m = kotlin.math.sqrt((e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]).toDouble())
+                motion = motion * 0.92 + m * 0.08
+                if (motion > 0.45) lastMovingAt = now
+                updateWalking(now)
+                return
+            }
+
+            android.hardware.Sensor.TYPE_GRAVITY -> {
+                for (k in 0..2) gravity[k] = e.values[k]
+                hasGravity = true
+                return
+            }
+
+            android.hardware.Sensor.TYPE_ACCELEROMETER -> {
+                val m = kotlin.math.sqrt((e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]).toDouble())
+                if (linear == null) {
+                    motion = motion * 0.92 + kotlin.math.abs(m - 9.81) * 0.08
+                    if (motion > 0.55) lastMovingAt = now
+                }
+                // Software step detector: a peak above 1 g + 1.1 m/s², at least 300 ms after the last step
+                if (!hwSteps) {
+                    accMag = accMag * 0.75 + m * 0.25
+                    if (armed && accMag > 10.9 && now - lastStepAt > 300) { countStep(now); armed = false }
+                    else if (accMag < 9.9) armed = true
+                }
+                if (gravitySensor == null) {
+                    for (k in 0..2) gravity[k] = if (hasGravity) gravity[k] * 0.8f + e.values[k] * 0.2f else e.values[k]
+                    hasGravity = true
+                }
+                updateWalking(now)
+                if (!useMagnet || !hasGeomag) return
+                if (!android.hardware.SensorManager.getRotationMatrix(matrix, null, gravity, geomag)) return
+                absoluteHeading(now, 0.03)
+                return
+            }
+
+            android.hardware.Sensor.TYPE_MAGNETIC_FIELD -> {
+                for (k in 0..2) geomag[k] = if (hasGeomag) geomag[k] * 0.7f + e.values[k] * 0.3f else e.values[k]
+                hasGeomag = true
+                if (!hasGravity) return
+                if (!android.hardware.SensorManager.getRotationMatrix(matrix, null, gravity, geomag)) return
+                absoluteHeading(now, 0.03)
+                return
+            }
+
+            android.hardware.Sensor.TYPE_GYROSCOPE -> {
+                // Turn rate around the vertical axis = gyro vector · "up" (from gravity)
+                if (lastGyroNs != 0L && hasGravity) {
+                    val dt = (e.timestamp - lastGyroNs) / 1e9
+                    if (dt in 0.0..0.2) {
+                        val g = kotlin.math.sqrt((gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).toDouble())
+                        if (g > 1.0) {
+                            val yawRate = (e.values[0] * gravity[0] + e.values[1] * gravity[1] + e.values[2] * gravity[2]) / g
+                            val base = fused ?: if (hasAbsolute) null else 0.0
+                            if (base != null) {
+                                fused = normDeg(base - Math.toDegrees(yawRate * dt))   // counter-clockwise turn = heading goes down
+                                publish(now)
+                            }
+                        }
+                    }
+                }
+                lastGyroNs = e.timestamp
+                return
+            }
+
+            else -> {   // rotation vector
+                android.hardware.SensorManager.getRotationMatrixFromVector(matrix, e.values)
+                if (e.values.size > 4 && e.values[4] >= 0f) lowAccuracy = e.values[4] > Math.toRadians(35.0)
+                absoluteHeading(now, if (gyro != null) 0.06 else 0.15)
+            }
+        }
+    }
+
+    // Compass reading from `matrix` → pull the fused heading towards it
+    private fun absoluteHeading(now: Long, gain: Double) {
+        android.hardware.SensorManager.getOrientation(matrix, orientation)
+        // Phone held upright in front of you: use the back of the phone as "forward"
+        val up = kotlin.math.abs(orientation[1]) > Math.PI / 4
+        if (up) {
+            android.hardware.SensorManager.remapCoordinateSystem(
+                matrix, android.hardware.SensorManager.AXIS_X, android.hardware.SensorManager.AXIS_Z, remapped)
+            android.hardware.SensorManager.getOrientation(remapped, orientation)
+        }
+        val abs = normDeg(Math.toDegrees(orientation[0].toDouble()))
+        val f = fused
+        fused = when {
+            f == null || upright != up -> abs                       // first reading, or the phone changed grip
+            gyro == null -> normDeg(f + relDeg(abs, f) * gain)      // no gyro: just smooth the compass
+            else -> normDeg(f + relDeg(abs, f) * (if (lowAccuracy) gain * 0.2 else gain))   // gyro leads, compass corrects drift
+        }
+        upright = up
+        publish(now)
+    }
+
+    private fun updateWalking(now: Long) {
+        val w = now - lastMovingAt < 1500 || now - lastStepAt < 1500
+        if (w != walking) walking = w
+    }
+
+    private fun publish(now: Long) {
+        val h = fused ?: return
+        // Turn detection: heading changed by 70°+ within 2 seconds
+        history.addLast(now to h)
+        while (history.isNotEmpty() && now - history.first().first > 2000) history.removeFirst()
+        val change = relDeg(h, history.first().second)
+        if (now - turnAt > 2500 && history.size > 5 && kotlin.math.abs(change) >= 70.0) {
+            turnSign = when {
+                kotlin.math.abs(change) >= 150.0 -> 2
+                change > 0 -> 1
+                else -> -1
+            }
+            turnAt = now
+            history.clear()
+        }
+        if (now - lastPublish >= 80) { heading = h; lastPublish = now }   // ~12 updates/s for the UI
+    }
+}
+
+// Weighted average of the (up to) 3 closest beacons
+private fun estimatePosition(readings: List<Pair<RegisteredBeacon, Double>>): Pair<Double, Double>? {
+    if (readings.isEmpty()) return null
+    var sw = 0.0; var sx = 0.0; var sy = 0.0
+    readings.sortedBy { it.second }.take(3).forEach { (b, d) ->
+        val dd = d.coerceAtLeast(0.5)
+        val w = 1.0 / (dd * dd)
+        sw += w; sx += w * b.x; sy += w * b.y
+    }
+    return (sx / sw) to (sy / sw)
+}
+
+private data class RouteProgress(val segment: Int, val offRoute: Double, val remaining: Double)
+
+// Where you are along the route: closest segment, distance off it, metres left
+private fun routeProgress(nodes: List<RoutingNode>, x: Double, y: Double): RouteProgress {
+    if (nodes.size == 1) return RouteProgress(0, 0.0, kotlin.math.hypot(nodes[0].x - x, nodes[0].y - y))
+    val lengths = (0 until nodes.lastIndex).map { kotlin.math.hypot(nodes[it + 1].x - nodes[it].x, nodes[it + 1].y - nodes[it].y) }
+    var best = 0; var bestDist = Double.MAX_VALUE; var bestT = 0.0
+    for (i in 0 until nodes.lastIndex) {
+        val ax = nodes[i].x; val ay = nodes[i].y
+        val vx = nodes[i + 1].x - ax; val vy = nodes[i + 1].y - ay
+        val len2 = vx * vx + vy * vy
+        val t = if (len2 == 0.0) 0.0 else (((x - ax) * vx + (y - ay) * vy) / len2).coerceIn(0.0, 1.0)
+        val d = kotlin.math.hypot(ax + t * vx - x, ay + t * vy - y)
+        if (d <= bestDist + 0.05) { best = i; bestDist = d; bestT = t }   // prefer later segments on ties
+    }
+    val remaining = (1 - bestT) * lengths[best] + lengths.drop(best + 1).sum()
+    return RouteProgress(best, bestDist, remaining)
+}
+
+private fun guideNodeName(n: RoutingNode, dest: ServerDestination): String =
+    if (n.id == dest.navigationNodeId) dest.name
+    else routingNodeLabel(n).lowercase().replaceFirstChar { it.uppercase() }
+
+private data class RouteStep(val nodeIndex: Int, val icon: ImageVector, val text: String)
+
+private fun buildSteps(nodes: List<RoutingNode>, dest: ServerDestination, mirrored: Boolean): List<RouteStep> {
+    if (nodes.size < 2) return emptyList()
+    val out = mutableListOf<RouteStep>()
+    var walked = 0.0
+    for (i in 1 until nodes.size) {
+        walked += kotlin.math.hypot(nodes[i].x - nodes[i - 1].x, nodes[i].y - nodes[i - 1].y)
+        if (i == nodes.lastIndex) {
+            out += RouteStep(i, Icons.Default.ArrowUpward, "Walk ${corridorDistanceText(walked)}")
+            out += RouteStep(i, Icons.Default.Flag, "Arrive at ${dest.name}")
+        } else {
+            val t = relDeg(segBearing(nodes[i], nodes[i + 1], mirrored), segBearing(nodes[i - 1], nodes[i], mirrored))
+            if (kotlin.math.abs(t) >= 30.0) {
+                out += RouteStep(i, Icons.Default.ArrowUpward, "Walk ${corridorDistanceText(walked)}")
+                out += RouteStep(i, if (t > 0) Icons.Default.TurnRight else Icons.Default.TurnLeft,
+                    "Turn ${if (t > 0) "right" else "left"} at ${guideNodeName(nodes[i], dest)}")
+                walked = 0.0
+            }
+        }
+    }
+    return out
+}
+
+private enum class GuideState { Locating, Straight, Turn, TurnAround, WrongWay, Arrived, NoRoute }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GuideScreen(dest: ServerDestination?, onBack: () -> Unit, onDone: () -> Unit) {
+    if (dest == null) { LaunchedEffect(Unit) { onBack() }; return }
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+
+    // ── Map data ──
+    var graph by remember { mutableStateOf(AppCache.peekGraph()) }
+    var beacons by remember { mutableStateOf(AppCache.peekBeacons() ?: emptyList()) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var reload by remember { mutableStateOf(0) }
+    LaunchedEffect(reload) {
+        loadError = null
+        try {
+            beacons = AppCache.beacons(force = reload > 0)
+            graph = AppCache.graph(force = reload > 0)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { loadError = "Couldn't load the map. Check the connection." }
+    }
+
+    // ── Bluetooth scanner + motion sensors ──
+    val controller = remember(context, beacons) { ForegroundBeaconScanner(context, beacons) }
+    val tracker = remember(context) { MotionTracker(context) }
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (controller.hasPermissions()) controller.start() else controller.permissionDenied()
+    }
+    fun startScan() {
+        if (controller.hasPermissions()) controller.start() else permissionLauncher.launch(controller.neededPermissions())
+    }
+    LaunchedEffect(controller) { if (beacons.isNotEmpty() && controller.hasPermissions()) controller.start() }
+    val stepPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { tracker.restart() }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 29 &&
+            context.checkSelfPermission(android.Manifest.permission.ACTIVITY_RECOGNITION) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            stepPermission.launch(android.Manifest.permission.ACTIVITY_RECOGNITION)
+    }
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(controller, tracker, owner) {
+        tracker.start()
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) { controller.stop(); tracker.stop() }
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_START) {
+                tracker.start()
+                if (!controller.scanning && beacons.isNotEmpty() && controller.hasPermissions()) controller.start()
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer); controller.stop(); tracker.stop() }
+    }
+
+    // ── Voice ──
+    val tts = remember { mutableStateOf<android.speech.tts.TextToSpeech?>(null) }
+    DisposableEffect(Unit) {
+        var engine: android.speech.tts.TextToSpeech? = null
+        engine = android.speech.tts.TextToSpeech(context) { status ->
+            if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+                engine?.language = java.util.Locale.US
+                tts.value = engine
+            }
+        }
+        onDispose { engine?.shutdown(); tts.value = null }
+    }
+
+    // ── Map direction (compass calibration) ──
+    var mapHeading by remember { mutableStateOf(MapHeading.heading(context, dest.floorId)) }
+    var mirrored by remember { mutableStateOf(MapHeading.mirrored(context, dest.floorId)) }
+    var showCalibrate by remember { mutableStateOf(false) }
+
+    // ── Live navigation state ──
+    var pos by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    var routeNodes by remember { mutableStateOf<List<RoutingNode>>(emptyList()) }
+    var progress by remember { mutableStateOf<RouteProgress?>(null) }
+    var aim by remember { mutableStateOf<Pair<Double, Double>?>(null) }   // map vector from you to where you should head
+    var wrongWay by remember { mutableStateOf(false) }
+    var arrived by remember { mutableStateOf(false) }
+    var noRoute by remember { mutableStateOf<String?>(null) }
+    var rerouting by remember { mutableStateOf(false) }
+    var heard by remember { mutableStateOf(0) }
+    var liveIds by remember { mutableStateOf(setOf<Long>()) }
+    var walkedMetres by remember { mutableStateOf(0.0) }
+
+    LaunchedEffect(controller, graph) {
+        val g = graph ?: return@LaunchedEffect
+        val byId = g.nodes.associateBy { it.id }
+        val connected = g.edges.map { it.from }.toSet()
+        val candidates = g.nodes.filter { it.floorId == dest.floorId && it.id in connected }
+        val remHistory = ArrayDeque<Pair<Long, Double>>()
+        var offTicks = 0
+        var awayTicks = 0
+        var lastTurnSeen = tracker.turnAt
+        var smooth: Pair<Double, Double>? = null
+        var lastSteps = tracker.steps
+
+        fun plan(x: Double, y: Double) {
+            val start = candidates.minByOrNull { kotlin.math.hypot(it.x - x, it.y - y) } ?: return
+            val r = runCatching { shortestRoute(g, start.id, dest.navigationNodeId, AccessibilityPrefs.stepFree) }.getOrNull()
+            if (r == null) {
+                noRoute = if (AccessibilityPrefs.stepFree) "No step-free route to ${dest.name}." else "No route to ${dest.name}."
+                routeNodes = emptyList()
+            } else {
+                noRoute = null
+                routeNodes = r.nodeIds.map { byId.getValue(it) }
+            }
+            remHistory.clear()
+        }
+
+        while (true) {
+            controller.checkWhileScanning()
+            val now = android.os.SystemClock.elapsedRealtime()
+            val snap = controller.snapshot()
+            val readings = if (!controller.scanning) emptyList() else beacons.filter { it.floorId == dest.floorId }.mapNotNull { b ->
+                snap[liveIdentity(b)]?.takeIf { isLiveReadingFresh(now, it.seenAt) }?.let { b to corridorMetres(it.filtered, b.txPower) }
+            }
+            heard = readings.size
+            liveIds = readings.map { it.first.id }.toSet()
+            // 1) Steps × step length in the compass direction move you on the map (dead reckoning)
+            val newSteps = (tracker.steps - lastSteps).coerceIn(0, 6)
+            lastSteps = tracker.steps
+            val hNow = tracker.heading
+            val mhNow = mapHeading
+            val stepLen = NavPrefs.walkSpeed * 0.6                 // ≈ 0.72 m per step at normal speed
+            val cur = smooth
+            if (cur != null && newSteps > 0 && hNow != null && mhNow != null) {
+                val (ux, uy) = bearingToMap(hNow, mhNow, mirrored)
+                smooth = (cur.first + ux * stepLen * newSteps) to (cur.second + uy * stepLen * newSteps)
+                walkedMetres += stepLen * newSteps
+            } else if (newSteps > 0) walkedMetres += stepLen * newSteps
+            // 2) Beacons pull the position back (they don't drift; steps are smoother between readings)
+            estimatePosition(readings)?.let { raw ->
+                val s0 = smooth
+                smooth = if (s0 == null || kotlin.math.hypot(raw.first - s0.first, raw.second - s0.second) > 4.0) raw
+                else {
+                    val k = if (newSteps > 0 && hNow != null && mhNow != null) 0.2 else 0.35
+                    (s0.first * (1 - k) + raw.first * k) to (s0.second * (1 - k) + raw.second * k)
+                }
+            }
+            pos = smooth
+
+            // A sharp turn resets the "getting further away" history
+            if (tracker.turnAt != lastTurnSeen) { lastTurnSeen = tracker.turnAt; remHistory.clear(); awayTicks = 0 }
+
+            val p = smooth
+            if (p != null && !arrived && noRoute == null) {
+                if (routeNodes.isEmpty()) plan(p.first, p.second)
+                val nodes = routeNodes
+                if (nodes.isNotEmpty()) {
+                    val pr = routeProgress(nodes, p.first, p.second)
+                    progress = pr
+
+                    // Far from the route for 1.5 s -> recalculate from where you are
+                    offTicks = if (pr.offRoute > 2.5) offTicks + 1 else 0
+                    if (offTicks >= 3) { rerouting = true; plan(p.first, p.second); offTicks = 0 }
+                    else if (offTicks == 0) rerouting = false
+
+                    // Head for the next point (or the one after, if you're already on top of it)
+                    var target = (pr.segment + 1).coerceAtMost(nodes.lastIndex)
+                    if (target < nodes.lastIndex &&
+                        kotlin.math.hypot(nodes[target].x - p.first, nodes[target].y - p.second) < 1.0) target++
+                    val aimVec = (nodes[target].x - p.first) to (nodes[target].y - p.second)
+                    aim = aimVec
+
+                    val toDest = kotlin.math.hypot(nodes.last().x - p.first, nodes.last().y - p.second)
+                    if (pr.remaining < 1.0 || toDest < 1.0) {
+                        arrived = true
+                        wrongWay = false
+                    } else {
+                        // Signal 1: while walking, the distance left keeps growing
+                        remHistory.addLast(now to pr.remaining)
+                        while (remHistory.isNotEmpty() && now - remHistory.first().first > 5000) remHistory.removeFirst()
+                        val bestRemaining = remHistory.minOf { it.second }
+                        val growing = tracker.walking && remHistory.size >= 6 && pr.remaining - bestRemaining > 1.0
+
+                        // Signal 2: walking while the phone faces away from the route (needs the compass)
+                        val h = tracker.heading
+                        val mh = mapHeading
+                        val facingAway = h != null && mh != null && !tracker.lowAccuracy &&
+                                kotlin.math.abs(relDeg(mapToBearing(aimVec.first, aimVec.second, mh, mirrored), h)) > 135.0
+                        awayTicks = if (tracker.walking && facingAway) awayTicks + 1 else 0
+
+                        wrongWay = growing || awayTicks >= 4
+                    }
+                }
+            }
+            delay(500)
+        }
+    }
+
+    // ── What to tell the user right now ──
+    val nodes = routeNodes
+    val pr = progress
+    val h = tracker.heading
+    val mh = mapHeading
+    val compassOk = h != null && mh != null && !tracker.lowAccuracy
+    val rel: Double? = aim?.let { (ax, ay) -> if (compassOk) relDeg(mapToBearing(ax, ay, mh!!, mirrored), h!!) else null }
+
+    // Next corner on the route (node index, turn angle; + = right)
+    val nextTurn: Pair<Int, Double>? = if (pr != null && nodes.size >= 3) {
+        ((pr.segment + 1) until nodes.lastIndex).firstNotNullOfOrNull { i ->
+            val t = relDeg(segBearing(nodes[i], nodes[i + 1], mirrored), segBearing(nodes[i - 1], nodes[i], mirrored))
+            if (kotlin.math.abs(t) >= 30.0) i to t else null
+        }
+    } else null
+    val distToTurn: Double? = nextTurn?.let { (i, _) -> pos?.let { (x, y) -> kotlin.math.hypot(nodes[i].x - x, nodes[i].y - y) } }
+
+    val state = when {
+        loadError != null || noRoute != null -> GuideState.NoRoute
+        arrived -> GuideState.Arrived
+        pos == null || nodes.isEmpty() -> GuideState.Locating
+        wrongWay -> GuideState.WrongWay
+        rel != null && kotlin.math.abs(rel) > 135.0 -> GuideState.TurnAround
+        rel != null && kotlin.math.abs(rel) > 35.0 -> GuideState.Turn
+        rel == null && nextTurn != null && (distToTurn ?: 99.0) < 1.5 -> GuideState.Turn
+        else -> GuideState.Straight
+    }
+    val turnRight = if (rel != null && kotlin.math.abs(rel) > 35.0) rel > 0 else (nextTurn?.second ?: 0.0) > 0
+    val remaining = pr?.remaining ?: 0.0
+
+    val (title, subtitle) = when (state) {
+        GuideState.Locating -> "Finding your position…" to
+                (if (!controller.scanning) "Tap here to turn on Bluetooth scanning" else "Walk a few steps so nearby beacons can find you")
+        GuideState.NoRoute -> "Can't guide you there" to (loadError ?: noRoute.orEmpty())
+        GuideState.Arrived -> "You've arrived" to dest.name
+        GuideState.WrongWay -> "Wrong way" to "Turn around — ${dest.name} is behind you"
+        GuideState.TurnAround -> "Turn around" to "${dest.name} is behind you"
+        GuideState.Turn -> (if (turnRight) "Turn right" else "Turn left") to
+                (if (nextTurn != null && distToTurn != null && (rel == null || kotlin.math.abs(rel) <= 35.0))
+                    "in ${corridorDistanceText(distToTurn)} · at ${guideNodeName(nodes[nextTurn.first], dest)}"
+                else "then walk straight")
+        GuideState.Straight -> "Go straight" to
+                (if (nextTurn != null && distToTurn != null)
+                    "${corridorDistanceText(distToTurn)}, then turn ${if (nextTurn.second > 0) "right" else "left"}"
+                else "${corridorDistanceText(remaining)} to ${dest.name}")
+    }
+
+    // Arrow angle: live compass when calibrated, otherwise the next manoeuvre from the map
+    val arrowTarget = when {
+        rel != null -> rel
+        state == GuideState.Turn -> if (turnRight) 90.0 else -90.0
+        else -> 0.0
+    }
+    val arrowDeg by animateFloatAsState(arrowTarget.toFloat(), tween(250), label = "arrow")
+    val cardColor by animateColorAsState(when (state) {
+        GuideState.Straight -> Blue
+        GuideState.Turn -> Color(0xFF7C5CFC)
+        GuideState.TurnAround, GuideState.WrongWay -> Color(0xFFE5484D)
+        GuideState.Arrived -> Green
+        else -> Ink
+    }, label = "guideCard")
+
+    // Keep the screen on during directions (Profile setting)
+    val hostView = androidx.compose.ui.platform.LocalView.current
+    DisposableEffect(NavPrefs.keepScreenOn) {
+        hostView.keepScreenOn = NavPrefs.keepScreenOn
+        onDispose { hostView.keepScreenOn = false }
+    }
+
+    // Beacons and the destination placed along the road (left / right of the route)
+    val roadItems: List<RoadSideItem> = run {
+        val p0 = pos ?: return@run emptyList()
+        val a0 = aim ?: return@run emptyList()
+        val len = kotlin.math.hypot(a0.first, a0.second).coerceAtLeast(0.01)
+        val dx = a0.first / len; val dy = a0.second / len
+        val turnNode = nextTurn?.let { nodes[it.first] }
+        val nextDir = nextTurn?.let { (i, _) ->
+            val n1 = nodes[i]; val n2 = nodes[i + 1]
+            val l = kotlin.math.hypot(n2.x - n1.x, n2.y - n1.y).coerceAtLeast(0.01)
+            ((n2.x - n1.x) / l) to ((n2.y - n1.y) / l)
+        }
+        val list = mutableListOf<RoadSideItem>()
+        fun place(id: Long, label: String, badge: String, bx: Double, by: Double, color: Color, live: Boolean, onRoad: Boolean) {
+            val vx = bx - p0.first; val vy = by - p0.second
+            var s = vx * dx + vy * dy
+            var lat = dx * vy - dy * vx                         // + = left
+            if (turnNode != null && nextDir != null && distToTurn != null && s > distToTurn) {
+                val wx = bx - turnNode.x; val wy = by - turnNode.y
+                val a2 = wx * nextDir.first + wy * nextDir.second
+                if (a2 > 0) { s = distToTurn + 1.8 * Math.PI / 2 + a2; lat = nextDir.first * wy - nextDir.second * wx }
+            }
+            if (mirrored) lat = -lat
+            if (s < 0.3 || s > 40.0 || (!onRoad && kotlin.math.abs(lat) > 8.0)) return
+            list += RoadSideItem(id, label, badge, s, if (onRoad) 0 else if (lat >= 0) -1 else 1, color, live)
+        }
+        if (NavPrefs.roadBeacons) beacons.filter { it.floorId == dest.floorId }.forEach { b ->
+            val live = b.id in liveIds
+            place(b.id, b.label, "${b.minor}", b.x, b.y, if (live) Green else Color(0xFF8C99B0), live, false)
+        }
+        nodes.lastOrNull()?.let { n -> place(-1L, dest.name, "★", n.x, n.y, placeColor(dest.type), true, true) }
+        list
+    }
+    val bannerIcon: ImageVector? = when (state) {
+        GuideState.Straight -> Icons.Default.ArrowUpward
+        GuideState.Turn -> if (turnRight) Icons.Default.TurnRight else Icons.Default.TurnLeft
+        GuideState.TurnAround, GuideState.WrongWay -> Icons.Default.UTurnLeft
+        GuideState.Arrived -> Icons.Default.CheckCircle
+        GuideState.NoRoute -> Icons.Default.Close
+        GuideState.Locating -> null
+    }
+
+    // Vibrate + speak when the instruction really changes (stable for 0.7 s)
+    val cue = if (state == GuideState.Turn) "turn-$turnRight" else state.name
+    LaunchedEffect(cue) {
+        if (state == GuideState.Locating) return@LaunchedEffect
+        delay(700)
+        if (AccessibilityPrefs.vibrate && state in setOf(GuideState.Turn, GuideState.TurnAround, GuideState.WrongWay, GuideState.Arrived)) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            if (state == GuideState.WrongWay || state == GuideState.Arrived) {
+                delay(200); haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            }
+        }
+        if (AccessibilityPrefs.speak) {
+            tts.value?.speak("$title. $subtitle", android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "nav")
+        }
+    }
+
+    val steps = remember(nodes, mirrored) { buildSteps(nodes, dest, mirrored) }
+    val currentStep = steps.indexOfFirst { it.nodeIndex > (pr?.segment ?: -1) }
+    val justTurned = android.os.SystemClock.elapsedRealtime() - tracker.turnAt < 2500 && tracker.turnAt > 0
+
+    Column(
+        Modifier.fillMaxSize().background(Color(0xFFF6F8FC)).verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Header
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") }
+            Column(Modifier.weight(1f)) {
+                Text(dest.name, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    if (pr != null && !arrived) "${corridorDistanceText(remaining)} left · about ${kotlin.math.max(1, (remaining / NavPrefs.walkSpeed).toInt())} s"
+                    else placeTypeLabel(dest.type),
+                    color = Muted, fontSize = 13.sp
+                )
+            }
+            IconButton(onClick = { showCalibrate = true }) {
+                Icon(Icons.Default.Explore, "Set map direction", tint = if (mapHeading != null) Blue else Muted)
+            }
+        }
+
+        // Instruction above the road, then the 3D road with you as the arrow
+        RoadBanner(bannerIcon, title, subtitle, cardColor, loading = state == GuideState.Locating,
+            onClick = if (state == GuideState.Locating && !controller.scanning) ({ startScan() }) else null)
+        if (rerouting) Text("Recalculating route…", color = Muted, fontSize = 13.sp)
+        Box(Modifier.fillMaxWidth().height(360.dp).clip(RoundedCornerShape(24.dp))) {
+            RoadView(
+                arrowDeg = if (state == GuideState.Locating || state == GuideState.NoRoute) null else rel?.toFloat(),
+                turnAt = if (state == GuideState.Arrived) null else distToTurn,
+                turnDir = if (state == GuideState.Arrived) 0 else nextTurn?.let { if (it.second > 0) 1 else -1 } ?: 0,
+                items = roadItems, walking = tracker.walking, accent = cardColor
+            )
+            MarkerToggle(Modifier.align(Alignment.TopEnd).padding(10.dp))
+        }
+
+        // Turn detected by the sensors
+        if (justTurned && !arrived) {
+            InfoChip(
+                when (tracker.turnSign) { 2 -> "↩ You turned around"; 1 -> "↱ You turned right"; else -> "↰ You turned left" },
+                Color(0xFF7C5CFC)
+            )
+        }
+
+        // Status chips
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            InfoChip(if (tracker.walking) "🚶 Walking" else "🧍 Standing", Ink)
+            when {
+                !tracker.hasCompass -> InfoChip("🧭 No compass sensor on this phone", Muted)
+                tracker.relativeOnly && mapHeading == null -> Box(Modifier.clickable { showCalibrate = true }) { InfoChip("🧭 Gyroscope · tap to set direction", Color(0xFFB36528)) }
+                mapHeading == null -> Box(Modifier.clickable { showCalibrate = true }) { InfoChip("🧭 Tap to set direction", Color(0xFFB36528)) }
+                tracker.lowAccuracy -> InfoChip("🧭 Low accuracy · move phone in a figure-8", Color(0xFFB36528))
+                else -> InfoChip("🧭 Compass on", Green)
+            }
+            InfoChip("📡 $heard beacon${if (heard == 1) "" else "s"}", if (heard > 0) Green else Muted)
+            if (tracker.steps > 0) InfoChip("👣 ${tracker.steps} steps · ${corridorDistanceText(walkedMetres)}", Ink)
+            tracker.altitudeChange?.let { a ->
+                if (kotlin.math.abs(a) > 2.5) InfoChip(if (a > 0) "⬆ You went up ~${kotlin.math.round(a / 3.5).toInt().coerceAtLeast(1)} floor" else "⬇ You went down ~${kotlin.math.round(-a / 3.5).toInt().coerceAtLeast(1)} floor", Color(0xFF7C5CFC))
+            }
+            if (AccessibilityPrefs.stepFree) InfoChip("♿ Step-free route", Blue)
+        }
+
+        // Route steps
+        if (steps.isNotEmpty() && !arrived) {
+            SectionHeader("Route")
+            steps.forEachIndexed { i, s ->
+                val current = i == currentStep
+                val done = currentStep >= 0 && i < currentStep
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                        .background(if (current) LightBlue else Color.White).padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(s.icon, null, tint = if (done) Muted else Blue)
+                    Spacer(Modifier.width(12.dp))
+                    Text(s.text, color = if (done) Muted else Ink,
+                        fontWeight = if (current) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+
+        Button(
+            onClick = if (arrived) onDone else onBack,
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = if (arrived) Green else Ink)
+        ) { Text(if (arrived) "Done" else "End navigation", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
+
+        if (loadError != null) OutlinedButton(onClick = { reload++ }, modifier = Modifier.fillMaxWidth()) { Text("Retry") }
+    }
+
+    if (showCalibrate) {
+        CompassCalibrationDialog(
+            tracker = tracker,
+            mirrored = mirrored,
+            onSave = { heading, mirror ->
+                MapHeading.save(context, dest.floorId, heading, mirror)
+                mapHeading = heading; mirrored = mirror; showCalibrate = false
+            },
+            onReset = {
+                MapHeading.clear(context, dest.floorId)
+                mapHeading = null; mirrored = false; showCalibrate = false
+            },
+            onDismiss = { showCalibrate = false }
+        )
+    }
+}
+
+@Composable
+private fun CompassCalibrationDialog(
+    tracker: MotionTracker, mirrored: Boolean,
+    onSave: (Double, Boolean) -> Unit, onReset: () -> Unit, onDismiss: () -> Unit
+) {
+    var mirror by remember { mutableStateOf(mirrored) }
+    val h = tracker.heading
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Explore, null) },
+        title = { Text("Set map direction") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("1. Stand at the entrance.\n2. Face along the corridor, towards the emergency exit at the far end.\n3. Hold the phone in front of you and tap Set.",
+                    color = Ink)
+                Text(
+                    if (h == null) "No compass reading yet. Turn the phone a little.\n${tracker.sensorSummary}"
+                    else "Compass: ${h.toInt()}°" + (if (tracker.lowAccuracy) " · low accuracy, move the phone in a figure-8" else "") +
+                            (if (tracker.relativeOnly) "\nThis phone has no magnetic compass: set the direction again each time you start navigating." else ""),
+                    color = Muted, fontSize = 13.sp
+                )
+                Row(Modifier.fillMaxWidth().clickable { mirror = !mirror }, verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = mirror, onCheckedChange = { mirror = it })
+                    Text("Swap left and right (use if the arrows point to the wrong side)", fontSize = 13.sp, color = Ink)
+                }
+            }
+        },
+        confirmButton = { Button(onClick = { h?.let { onSave(it, mirror) } }, enabled = h != null) { Text("Set") } },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onReset) { Text("Reset") }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
+}
+// ───────────── Passenger: my trip, saved places, recents ─────────────
+
+private fun destKey(d: ServerDestination) = "${d.kind}:${d.id}"
+
+private fun ServerDestination.toJson(): JSONObject = JSONObject()
+    .put("id", id).put("name", name).put("type", type).put("floor_id", floorId)
+    .put("floor_name", floorName).put("node_id", navigationNodeId).put("kind", kind)
+
+private fun JSONObject.toDestination() = ServerDestination(
+    getLong("id"), getString("name"), getString("type"), getLong("floor_id"),
+    optString("floor_name", ""), getLong("node_id"), optString("kind", "facility")
+)
+
+// Stored on the phone: the user's flight, saved places and recent destinations.
+private object TripStore {
+    private const val PREFS = "airnav_trip"
+    var flight by mutableStateOf("")
+        private set
+    var gate by mutableStateOf<ServerDestination?>(null)
+        private set
+    var boardingAt by mutableStateOf<Long?>(null)
+        private set
+    var saved by mutableStateOf<List<ServerDestination>>(emptyList())
+        private set
+    var recent by mutableStateOf<List<ServerDestination>>(emptyList())
+        private set
+
+    private fun p(c: android.content.Context) = c.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+    private fun listFrom(json: String?): List<ServerDestination> = runCatching {
+        val a = org.json.JSONArray(json ?: "[]")
+        List(a.length()) { a.getJSONObject(it).toDestination() }
+    }.getOrDefault(emptyList())
+    private fun listTo(l: List<ServerDestination>): String =
+        org.json.JSONArray().apply { l.forEach { put(it.toJson()) } }.toString()
+
+    fun load(c: android.content.Context) {
+        val p = p(c)
+        flight = p.getString("flight", "") ?: ""
+        gate = p.getString("gate", null)?.let { runCatching { JSONObject(it).toDestination() }.getOrNull() }
+        boardingAt = p.getLong("boarding_at", -1L).takeIf { it > 0 }
+        saved = listFrom(p.getString("saved", null))
+        recent = listFrom(p.getString("recent", null))
+    }
+
+    fun saveTrip(c: android.content.Context, flight: String, gate: ServerDestination, boardingAt: Long) {
+        this.flight = flight; this.gate = gate; this.boardingAt = boardingAt
+        p(c).edit().putString("flight", flight).putString("gate", gate.toJson().toString())
+            .putLong("boarding_at", boardingAt).apply()
+    }
+
+    fun setGate(c: android.content.Context, d: ServerDestination) {
+        gate = d
+        p(c).edit().putString("gate", d.toJson().toString()).apply()
+    }
+
+    fun clearTrip(c: android.content.Context) {
+        flight = ""; gate = null; boardingAt = null
+        p(c).edit().remove("flight").remove("gate").remove("boarding_at").apply()
+    }
+
+    fun isSaved(d: ServerDestination) = saved.any { destKey(it) == destKey(d) }
+
+    fun toggleSaved(c: android.content.Context, d: ServerDestination) {
+        saved = if (isSaved(d)) saved.filterNot { destKey(it) == destKey(d) } else listOf(d) + saved
+        p(c).edit().putString("saved", listTo(saved)).apply()
+    }
+
+    fun addRecent(c: android.content.Context, d: ServerDestination) {
+        recent = (listOf(d) + recent.filterNot { destKey(it) == destKey(d) }).take(5)
+        p(c).edit().putString("recent", listTo(recent)).apply()
+    }
+
+    fun clearRecent(c: android.content.Context) {
+        recent = emptyList()
+        p(c).edit().remove("recent").apply()
+    }
+}
+
+private fun formatCountdown(ms: Long): String {
+    val totalMin = kotlin.math.ceil(ms / 60_000.0).toLong()
+    return when {
+        totalMin <= 0 -> "now"
+        totalMin < 60 -> "$totalMin min"
+        else -> "${totalMin / 60} h ${totalMin % 60} min"
+    }
+}
+
+private fun formatClock(ms: Long): String {
+    val text = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(ms))
+    val today = java.util.Calendar.getInstance()
+    val that = java.util.Calendar.getInstance().apply { timeInMillis = ms }
+    val sameDay = today.get(java.util.Calendar.YEAR) == that.get(java.util.Calendar.YEAR) &&
+            today.get(java.util.Calendar.DAY_OF_YEAR) == that.get(java.util.Calendar.DAY_OF_YEAR)
+    return if (sameDay) text else "$text tomorrow"
+}
+
+// The next time the clock shows hour:minute (today, or tomorrow if that was more than an hour ago)
+private fun nextOccurrence(hour: Int, minute: Int): Long {
+    val cal = java.util.Calendar.getInstance().apply {
+        set(java.util.Calendar.HOUR_OF_DAY, hour); set(java.util.Calendar.MINUTE, minute)
+        set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
+    }
+    if (cal.timeInMillis < System.currentTimeMillis() - 60 * 60_000L) cal.add(java.util.Calendar.DAY_OF_MONTH, 1)
+    return cal.timeInMillis
+}
+
+private data class TripStatus(val title: String, val hint: String, val color: Color)
+
+private fun tripStatus(msLeft: Long): TripStatus = when {
+    msLeft > 45 * 60_000L -> TripStatus("Boarding in ${formatCountdown(msLeft)}",
+        "Plenty of time. Grab a coffee or visit the restrooms.", Green)
+    msLeft > 15 * 60_000L -> TripStatus("Boarding in ${formatCountdown(msLeft)}",
+        "Start heading to your gate soon.", Color(0xFFD97706))
+    msLeft > 0 -> TripStatus("Boarding in ${formatCountdown(msLeft)}",
+        "Go to your gate now.", Color(0xFFE5484D))
+    msLeft > -30 * 60_000L -> TripStatus("Boarding now", "Go to your gate immediately.", Color(0xFFE5484D))
+    else -> TripStatus("Boarding closed", "Update or remove this flight.", Muted)
+}
+
+private fun tripProgress(msLeft: Long): Float = (1f - msLeft / (120 * 60_000f)).coerceIn(0f, 1f)
+
+@Composable
+private fun TripScreen(onOpen: (ServerDestination) -> Unit, onGuide: (ServerDestination) -> Unit) {
+    val context = LocalContext.current
+    var editing by remember { mutableStateOf(false) }
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) { while (true) { now = System.currentTimeMillis(); delay(5_000) } }
+    val gate = TripStore.gate
+    val boarding = TripStore.boardingAt
+
+    Column(
+        Modifier.fillMaxSize().background(Color(0xFFF6F8FC)).verticalScroll(rememberScrollState()).padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text("My trip", fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, color = Ink)
+
+        if (gate == null || boarding == null) {
+            Column(
+                Modifier.fillMaxWidth().shadow(1.dp, RoundedCornerShape(22.dp))
+                    .background(Color.White, RoundedCornerShape(22.dp)).padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(Modifier.size(64.dp).background(LightBlue, CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Flight, null, tint = Blue, modifier = Modifier.size(32.dp))
+                }
+                Text("Add your flight", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Text("Get a boarding countdown, a heads-up when it's time to go, and one-tap directions to your gate.",
+                    color = Muted, textAlign = TextAlign.Center)
+                Button(onClick = { editing = true }, modifier = Modifier.fillMaxWidth().height(50.dp),
+                    shape = RoundedCornerShape(14.dp)) { Text("Add flight", fontWeight = FontWeight.SemiBold) }
+            }
+        } else {
+            val st = tripStatus(boarding - now)
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(st.color).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Flight, null, tint = Color.White)
+                    Spacer(Modifier.width(8.dp))
+                    Text(TripStore.flight.ifBlank { "My flight" }, color = Color.White, fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(gate.name, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                Text(st.title, color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold)
+                Text("Boarding at ${formatClock(boarding)}", color = Color.White.copy(alpha = .9f))
+                LinearProgressIndicator(
+                    progress = { tripProgress(boarding - now) },
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(6.dp).clip(RoundedCornerShape(3.dp)),
+                    color = Color.White, trackColor = Color.White.copy(alpha = .3f)
+                )
+                Text(st.hint, color = Color.White, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+            }
+            Button(onClick = { onGuide(gate) }, modifier = Modifier.fillMaxWidth().height(54.dp),
+                shape = RoundedCornerShape(14.dp)) {
+                Icon(Icons.Default.Navigation, null); Spacer(Modifier.width(8.dp))
+                Text("Take me to ${gate.name}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(onClick = { editing = true }, modifier = Modifier.weight(1f)) { Text("Edit") }
+                OutlinedButton(onClick = { TripStore.clearTrip(context) }, modifier = Modifier.weight(1f)) {
+                    Text("Remove", color = Color(0xFFE5484D))
+                }
+            }
+        }
+
+        SectionHeader("Saved places")
+        if (TripStore.saved.isEmpty()) Text("Tap ☆ on any place to save it here.", color = Muted)
+        else TripStore.saved.forEach { d -> PlaceRow(d) { onOpen(d) } }
+
+        if (TripStore.recent.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { SectionHeader("Recent") }
+                TextButton(onClick = { TripStore.clearRecent(context) }) { Text("Clear") }
+            }
+            TripStore.recent.forEach { d -> PlaceRow(d) { onOpen(d) } }
+        }
+    }
+
+    if (editing) TripEditorDialog(onDismiss = { editing = false })
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TripEditorDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    var flight by remember { mutableStateOf(TripStore.flight) }
+    var gate by remember { mutableStateOf(TripStore.gate) }
+    var time by remember {
+        mutableStateOf(TripStore.boardingAt?.let { ms ->
+            val c = java.util.Calendar.getInstance().apply { timeInMillis = ms }
+            c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE)
+        })
+    }
+    var gates by remember { mutableStateOf(AppCache.peekPlaces()?.filter { it.type == "GATE" }?.sortedBy { it.name } ?: emptyList()) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        try { gates = AppCache.places().filter { it.type == "GATE" }.sortedBy { it.name } }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { loadError = "Couldn't load gates. Check the connection." }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Flight, null) },
+        title = { Text("My flight") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    flight, { flight = it.uppercase().filter { c -> c.isLetterOrDigit() || c == ' ' }.take(10) },
+                    Modifier.fillMaxWidth(), label = { Text("Flight number") }, placeholder = { Text("ME 231") },
+                    singleLine = true, shape = RoundedCornerShape(12.dp)
+                )
+                Text("Gate", fontWeight = FontWeight.SemiBold, color = Ink)
+                when {
+                    loadError != null -> Text(loadError!!, color = Color(0xFFE5484D), fontSize = 13.sp)
+                    gates.isEmpty() -> CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                    else -> FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        gates.forEach { g ->
+                            FilterChip(
+                                selected = gate?.let { destKey(it) == destKey(g) } == true,
+                                onClick = { gate = g },
+                                label = { Text(g.name) }
+                            )
+                        }
+                    }
+                }
+                Text("Boarding time", fontWeight = FontWeight.SemiBold, color = Ink)
+                OutlinedButton(
+                    onClick = {
+                        val nowCal = java.util.Calendar.getInstance()
+                        val start = time ?: ((nowCal.get(java.util.Calendar.HOUR_OF_DAY) + 1) % 24) * 60
+                        android.app.TimePickerDialog(context, { _, h, m -> time = h * 60 + m }, start / 60, start % 60, true).show()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Schedule, null); Spacer(Modifier.width(8.dp))
+                    Text(time?.let { String.format(java.util.Locale.US, "%02d:%02d", it / 60, it % 60) } ?: "Choose time")
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val g = gate ?: return@Button
+                    val t = time ?: return@Button
+                    TripStore.saveTrip(context, flight.trim(), g, nextOccurrence(t / 60, t % 60))
+                    onDismiss()
+                },
+                enabled = gate != null && time != null
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+// Small reminder on Home when boarding is within 3 hours
+@Composable
+private fun TripBanner(onGate: (ServerDestination) -> Unit) {
+    val gate = TripStore.gate ?: return
+    val boarding = TripStore.boardingAt ?: return
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) { while (true) { now = System.currentTimeMillis(); delay(15_000) } }
+    val left = boarding - now
+    if (left > 3 * 60 * 60_000L || left < -30 * 60_000L) return
+    val st = tripStatus(left)
+    Column {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(st.color)
+                .clickable { onGate(gate) }.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.Flight, null, tint = Color.White)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text("${TripStore.flight.ifBlank { "Your flight" }} · ${st.title}", color = Color.White,
+                    fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Tap for directions to ${gate.name}", color = Color.White.copy(alpha = .9f), fontSize = 12.sp, maxLines = 1)
+            }
+            Icon(Icons.Default.ChevronRight, null, tint = Color.White)
+        }
+        Spacer(Modifier.height(10.dp))
+    }
+}
+
+// "Test voice" button for the Profile screen
+@Composable
+private fun VoiceTestButton() {
+    val context = LocalContext.current
+    val tts = remember { mutableStateOf<android.speech.tts.TextToSpeech?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        var engine: android.speech.tts.TextToSpeech? = null
+        engine = android.speech.tts.TextToSpeech(context) { status ->
+            if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+                engine?.language = java.util.Locale.US
+                tts.value = engine
+            } else failed = true
+        }
+        onDispose { engine?.shutdown(); tts.value = null }
+    }
+    OutlinedButton(
+        onClick = {
+            tts.value?.speak(if (UnitPrefs.feet) "Voice guidance is working. In 15 feet, turn left." else "Voice guidance is working. In 5 metres, turn left.",
+                android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "voice-test")
+        },
+        enabled = tts.value != null,
+        modifier = Modifier.fillMaxWidth().height(48.dp),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Icon(Icons.Default.RecordVoiceOver, null); Spacer(Modifier.width(8.dp))
+        Text(when {
+            failed -> "No voice engine on this phone"
+            tts.value == null -> "Preparing voice…"
+            else -> "Test voice"
+        })
+    }
+}
+
+@Composable
+private fun DestinationScreen(d: ServerDestination?, onBack: () -> Unit, onStart: () -> Unit = {}) {
+    if (d == null) { LaunchedEffect(Unit) { onBack() }; return }
+    val context = LocalContext.current
+    val color = placeColor(d.type)
+    val saved = TripStore.isSaved(d)
+    val isMyGate = TripStore.gate?.let { destKey(it) == destKey(d) } == true
+    Column(
+        Modifier.fillMaxSize().background(Color(0xFFF6F8FC)).verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack, modifier = Modifier.offset(x = (-12).dp)) { Icon(Icons.Default.ArrowBack, "Back") }
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = { TripStore.toggleSaved(context, d) }) {
+                Icon(
+                    if (saved) Icons.Default.Star else Icons.Default.StarBorder,
+                    if (saved) "Remove from saved places" else "Save place",
+                    tint = if (saved) Color(0xFFF5A524) else Muted
+                )
+            }
+        }
+        Box(Modifier.size(84.dp).background(color.copy(alpha = .12f), CircleShape), contentAlignment = Alignment.Center) {
+            Icon(placeIcon(d.type), null, tint = color, modifier = Modifier.size(42.dp))
+        }
+        Text(d.name, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold, color = Ink)
+        Text("${placeTypeLabel(d.type)} · ${d.floorName}", color = Muted, fontSize = 16.sp)
+        if (d.name.contains("accessible", ignoreCase = true)) InfoChip("♿ Wheelchair accessible", Blue)
+        if (d.type == "EXIT") InfoChip("🚪 Emergency exits never use elevators", Color(0xFFE5484D))
+        if (saved) InfoChip("★ Saved", Color(0xFFD97706))
+        PlaceDetailsSection(d)
+        Spacer(Modifier.height(4.dp))
+        Button(
+            onClick = onStart,
+            modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(14.dp)
+        ) {
+            Icon(Icons.Default.Navigation, null); Spacer(Modifier.width(8.dp))
+            Text("Start navigation", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+        if (d.type == "GATE") {
+            OutlinedButton(
+                onClick = { if (!isMyGate) TripStore.setGate(context, d) },
+                modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Default.Flight, null); Spacer(Modifier.width(8.dp))
+                Text(if (isMyGate) "This is my gate ✓" else "Set as my gate")
+            }
+        }
+    }
+}
+
+// ───────────── Place details: contacts, opening hours, menus ─────────────
+
+private data class OpenPeriod(val day: Int, val open: Int, val close: Int)   // day 0 = Monday; minutes from midnight
+private data class MenuItem(
+    val id: Long, val section: String, val name: String, val description: String,
+    val price: Double, val currency: String, val vegetarian: Boolean, val spicy: Boolean, val available: Boolean
+)
+private data class PlaceDetails(
+    val description: String = "", val phone: String = "", val website: String = "", val email: String = "",
+    val instagram: String = "", val priceLevel: Int = 0, val tags: List<String> = emptyList(),
+    val hours: List<OpenPeriod> = emptyList(), val menu: List<MenuItem> = emptyList()
+) {
+    val isEmpty get() = description.isBlank() && phone.isBlank() && website.isBlank() && email.isBlank() &&
+            instagram.isBlank() && tags.isEmpty() && hours.isEmpty() && menu.isEmpty()
+}
+
+private fun hhmm(s: String): Int = s.split(":").let { (it[0].toIntOrNull() ?: 0) * 60 + (it.getOrNull(1)?.toIntOrNull() ?: 0) }
+
+private val detailsCache = mutableMapOf<String, Pair<Long, PlaceDetails>>()
+
+private suspend fun requestPlaceDetails(kind: String, id: Long, force: Boolean = false): PlaceDetails = withContext(Dispatchers.IO) {
+    val key = "$kind:$id"
+    val now = android.os.SystemClock.elapsedRealtime()
+    detailsCache[key]?.takeIf { !force && now - it.first < 120_000 }?.let { return@withContext it.second }
+    val connection = URL("$BACKEND_URL/places/details?kind=${URLEncoder.encode(kind, "UTF-8")}&id=$id")
+        .openConnection() as HttpURLConnection
+    try {
+        connection.connectTimeout = 10_000
+        connection.readTimeout = 10_000
+        connection.setRequestProperty("Accept", "application/json")
+        if (connection.responseCode == 404) return@withContext PlaceDetails()      // backend not updated yet
+        if (connection.responseCode != 200) throw IOException("Details request failed")
+        val j = JSONObject(connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+        val tags = j.optJSONArray("tags")
+        val hours = j.optJSONArray("hours")
+        val menu = j.optJSONArray("menu")
+        val d = PlaceDetails(
+            description = j.optString("description"), phone = j.optString("phone"), website = j.optString("website"),
+            email = j.optString("email"), instagram = j.optString("instagram"), priceLevel = j.optInt("price_level"),
+            tags = List(tags?.length() ?: 0) { tags!!.getString(it) },
+            hours = List(hours?.length() ?: 0) { i ->
+                val h = hours!!.getJSONObject(i)
+                OpenPeriod(h.getInt("day"), hhmm(h.getString("open")), hhmm(h.getString("close")))
+            },
+            menu = List(menu?.length() ?: 0) { i ->
+                val m = menu!!.getJSONObject(i)
+                MenuItem(m.optLong("id"), m.optString("section", "Menu"), m.getString("name"), m.optString("description"),
+                    m.optDouble("price", 0.0), m.optString("currency", "USD"), m.optBoolean("vegetarian"),
+                    m.optBoolean("spicy"), m.optBoolean("available", true))
+            }
+        )
+        detailsCache[key] = now to d
+        d
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun timeText(min: Int): String {
+    val m = ((min % 1440) + 1440) % 1440
+    val h = m / 60; val mm = m % 60
+    val h12 = if (h % 12 == 0) 12 else h % 12
+    return if (mm == 0) "$h12 ${if (h < 12) "AM" else "PM"}" else "$h12:${"%02d".format(mm)} ${if (h < 12) "AM" else "PM"}"
+}
+
+private val DAY_NAMES = listOf("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+private data class OpenStatus(val open: Boolean, val text: String, val color: Color)
+
+// Open now? Handles periods that run past midnight and "open 24 hours".
+private fun openStatus(hours: List<OpenPeriod>, now: java.util.Calendar = java.util.Calendar.getInstance()): OpenStatus? {
+    if (hours.isEmpty()) return null
+    val today = (now.get(java.util.Calendar.DAY_OF_WEEK) + 5) % 7          // Calendar: Sunday = 1 → 6, Monday = 2 → 0
+    val nowMin = today * 1440 + now.get(java.util.Calendar.HOUR_OF_DAY) * 60 + now.get(java.util.Calendar.MINUTE)
+    val week = 7 * 1440
+    // every period as [start, end) in "minutes since Monday 00:00"
+    val spans = hours.map { p ->
+        val s = p.day * 1440 + p.open
+        val e = p.day * 1440 + (if (p.close <= p.open) p.close + 1440 else p.close)
+        s to e
+    }
+    if (spans.sumOf { it.second - it.first } >= week - 7) return OpenStatus(true, "Open 24 hours", Green)
+    fun contains(span: Pair<Int, Int>, t: Int) = (t in span.first until span.second) || (t + week in span.first until span.second)
+    val current = spans.firstOrNull { contains(it, nowMin) }
+    if (current != null) {
+        // closing time, following periods that start exactly when this one ends
+        var end = current.second
+        while (true) { val next = spans.firstOrNull { it.first % week == end % week && it != current } ?: break; if (next.second <= end) break; end = next.second }
+        val left = (end - nowMin + week) % week
+        return if (left <= 60) OpenStatus(true, "Closes soon · ${timeText(end)}", Color(0xFFD97706))
+        else OpenStatus(true, "Open · closes ${timeText(end)}", Green)
+    }
+    val next = spans.minByOrNull { (it.first - nowMin + week) % week } ?: return OpenStatus(false, "Closed", Color(0xFFE5484D))
+    val wait = (next.first - nowMin + week) % week
+    val dayIdx = (next.first / 1440) % 7
+    val whenText = when {
+        wait < 60 -> "opens in $wait min"
+        dayIdx == today && wait < 1440 -> "opens ${timeText(next.first)}"
+        dayIdx == (today + 1) % 7 -> "opens ${timeText(next.first)} tomorrow"
+        else -> "opens ${DAY_NAMES[dayIdx].take(3)} ${timeText(next.first)}"
+    }
+    return OpenStatus(false, "Closed · $whenText", if (wait < 60) Color(0xFFD97706) else Color(0xFFE5484D))
+}
+
+private fun moneyText(price: Double, currency: String): String {
+    val symbol = when (currency.uppercase()) { "USD" -> "$"; "EUR" -> "€"; "GBP" -> "£"; "LBP" -> "LBP "; else -> "$currency " }
+    val n = if (price % 1.0 == 0.0) price.toInt().toString() else String.format(java.util.Locale.US, "%.2f", price)
+    return symbol + n
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PlaceDetailsSection(d: ServerDestination) {
+    val context = LocalContext.current
+    var details by remember(d.kind, d.id) { mutableStateOf(detailsCache["${d.kind}:${d.id}"]?.second) }
+    var failed by remember(d.kind, d.id) { mutableStateOf(false) }
+    var reload by remember { mutableStateOf(0) }
+    LaunchedEffect(d.kind, d.id, reload) {
+        failed = false
+        try { details = requestPlaceDetails(d.kind, d.id, force = reload > 0) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { failed = true }
+    }
+    fun open(intent: android.content.Intent) {
+        runCatching { context.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+    val info = details
+    if (info == null) {
+        if (failed) TextButton(onClick = { reload++ }) { Text("Couldn't load the details · Try again") }
+        else Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.width(8.dp))
+            Text("Loading details…", color = Muted, fontSize = 13.sp)
+        }
+        return
+    }
+    if (info.isEmpty) return
+
+    // Live "Open / Closed" (re-checked every 30 s)
+    var tick by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) { while (true) { delay(30_000); tick++ } }
+    val status = remember(info.hours, tick) { openStatus(info.hours) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            status?.let { InfoChip((if (it.open) "🟢 " else "🔴 ") + it.text, it.color) }
+            if (info.priceLevel > 0) InfoChip("$".repeat(info.priceLevel.coerceAtMost(4)), Ink)
+        }
+
+        // Quick actions
+        val actions = buildList<Triple<ImageVector, String, () -> Unit>> {
+            if (info.phone.isNotBlank()) add(Triple(Icons.Default.Call, "Call") {
+                open(android.content.Intent(android.content.Intent.ACTION_DIAL, android.net.Uri.parse("tel:" + info.phone.filter { it.isDigit() || it == '+' })))
+            })
+            if (info.website.isNotBlank()) add(Triple(Icons.Default.Language, "Website") {
+                val url = if (info.website.startsWith("http")) info.website else "https://${info.website}"
+                open(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+            })
+            if (info.instagram.isNotBlank()) add(Triple(Icons.Default.PhotoCamera, "Instagram") {
+                open(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://instagram.com/${info.instagram.removePrefix("@")}")))
+            })
+            if (info.email.isNotBlank()) add(Triple(Icons.Default.Email, "Email") {
+                open(android.content.Intent(android.content.Intent.ACTION_SENDTO, android.net.Uri.parse("mailto:${info.email}")))
+            })
+            add(Triple(Icons.Default.Share, "Share") {
+                val text = buildString {
+                    append(d.name).append(" · ").append(d.floorName)
+                    status?.let { append("\n").append(it.text) }
+                    if (info.phone.isNotBlank()) append("\n").append(info.phone)
+                    if (info.website.isNotBlank()) append("\n").append(info.website)
+                }
+                open(android.content.Intent.createChooser(
+                    android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, text), "Share"))
+            })
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            actions.forEach { (icon, label, action) ->
+                Column(
+                    Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(Color.White).clickable(onClick = action).padding(vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(icon, null, tint = Blue)
+                    Spacer(Modifier.height(4.dp))
+                    Text(label, fontSize = 12.sp, color = Ink, maxLines = 1)
+                }
+            }
+        }
+
+        if (info.description.isNotBlank() || info.tags.isNotEmpty()) {
+            DetailCard("About") {
+                if (info.description.isNotBlank()) Text(info.description, color = Ink, fontSize = 15.sp)
+                if (info.tags.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    info.tags.forEach { InfoChip(it, Muted) }
+                }
+                if (info.phone.isNotBlank()) Text("📞 ${info.phone}", color = Ink, fontSize = 14.sp)
+                if (info.website.isNotBlank()) Text("🌐 ${info.website.removePrefix("https://").removePrefix("http://")}", color = Blue, fontSize = 14.sp)
+            }
+        }
+
+        if (info.hours.isNotEmpty()) {
+            val today = (java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK) + 5) % 7
+            var showWeek by remember { mutableStateOf(false) }
+            DetailCard("Opening hours", trailing = if (showWeek) "Hide" else "Whole week", onTrailing = { showWeek = !showWeek }) {
+                val days = if (showWeek) (0..6).toList() else listOf(today)
+                days.forEach { day ->
+                    val periods = info.hours.filter { it.day == day }
+                    val text = when {
+                        periods.isEmpty() -> "Closed"
+                        periods.any { it.open == 0 && it.close >= 1440 } -> "Open 24 hours"
+                        else -> periods.joinToString(", ") { "${timeText(it.open)} – ${timeText(it.close)}" }
+                    }
+                    Row(Modifier.fillMaxWidth()) {
+                        Text(if (day == today) "Today" else DAY_NAMES[day], Modifier.weight(1f),
+                            fontWeight = if (day == today) FontWeight.Bold else FontWeight.Normal, color = Ink)
+                        Text(text, fontWeight = if (day == today) FontWeight.Bold else FontWeight.Normal,
+                            color = if (periods.isEmpty()) Color(0xFFE5484D) else Ink)
+                    }
+                }
+            }
+        }
+
+        if (info.menu.isNotEmpty()) {
+            val sections = remember(info.menu) { info.menu.map { it.section }.distinct() }
+            var section by remember(sections) { mutableStateOf<String?>(null) }   // null = all
+            var vegOnly by remember { mutableStateOf(false) }
+            DetailCard("Menu", trailing = "${info.menu.size} items") {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    item { FilterChip(selected = section == null, onClick = { section = null }, label = { Text("All") }) }
+                    items(sections) { s -> FilterChip(selected = section == s, onClick = { section = s }, label = { Text(s) }) }
+                    item { FilterChip(selected = vegOnly, onClick = { vegOnly = !vegOnly }, label = { Text("🌱 Vegetarian") }) }
+                }
+                val shown = info.menu.filter { (section == null || it.section == section) && (!vegOnly || it.vegetarian) }
+                if (shown.isEmpty()) Text("Nothing here.", color = Muted)
+                shown.groupBy { it.section }.forEach { (sec, items) ->
+                    if (section == null) Text(sec, fontWeight = FontWeight.Bold, color = Blue, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+                    items.forEach { m ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.Top) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    m.name + (if (m.vegetarian) "  🌱" else "") + (if (m.spicy) "  🌶" else ""),
+                                    color = if (m.available) Ink else Muted, fontWeight = FontWeight.SemiBold,
+                                    textDecoration = if (m.available) null else TextDecoration.LineThrough
+                                )
+                                if (m.description.isNotBlank()) Text(m.description, color = Muted, fontSize = 13.sp)
+                                if (!m.available) Text("Not available right now", color = Color(0xFFE5484D), fontSize = 12.sp)
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Text(moneyText(m.price, m.currency), color = if (m.available) Ink else Muted, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailCard(title: String, trailing: String? = null, onTrailing: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
+    Surface(Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), color = Color.White, shadowElevation = 2.dp) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Ink, modifier = Modifier.weight(1f))
+                if (trailing != null) Text(trailing, color = if (onTrailing != null) Blue else Muted, fontSize = 13.sp,
+                    modifier = if (onTrailing != null) Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onTrailing).padding(4.dp) else Modifier)
+            }
+            content()
+        }
+    }
+}
+
+// ───────────── Units, saved login, data cache ─────────────
+
+private const val FT_PER_M = 3.28084
+
+// Metres or feet, for everything shown to users and technicians. Stored values stay in metres.
+private object UnitPrefs {
+    private const val PREFS = "airnav_units"
+    var feet by mutableStateOf(false)
+        private set
+    fun load(c: android.content.Context) {
+        feet = c.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).getBoolean("feet", false)
+    }
+    fun update(c: android.content.Context, feet: Boolean) {
+        this.feet = feet
+        c.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).edit().putBoolean("feet", feet).apply()
+    }
+}
+
+private fun lengthUnit(): String = if (UnitPrefs.feet) "ft" else "m"
+private fun toDisplayLength(metres: Double): Double = if (UnitPrefs.feet) metres * FT_PER_M else metres
+private fun fromDisplayLength(value: Double): Double = if (UnitPrefs.feet) value / FT_PER_M else value
+// For editable fields: "2.5", "8.2" … in the chosen unit
+private fun lengthField(metres: Double): String =
+    String.format(java.util.Locale.US, "%.2f", toDisplayLength(metres)).trimEnd('0').trimEnd('.')
+
+// "Remember me": email + password, the password encrypted with a key kept in the Android Keystore
+private object SavedLogin {
+    private const val PREFS = "airnav_login"
+    private const val KEY_ALIAS = "airnav_login_key"
+    private fun p(c: android.content.Context) = c.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+
+    private fun key(): javax.crypto.SecretKey {
+        val ks = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(KEY_ALIAS, null) as? javax.crypto.SecretKey)?.let { return it }
+        val gen = javax.crypto.KeyGenerator.getInstance(android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            android.security.keystore.KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT
+            ).setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    fun save(c: android.content.Context, email: String, password: String, technician: Boolean) {
+        runCatching {
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key())
+            val encrypted = cipher.doFinal(password.toByteArray(Charsets.UTF_8))
+            p(c).edit()
+                .putString("email", email)
+                .putString("iv", android.util.Base64.encodeToString(cipher.iv, android.util.Base64.NO_WRAP))
+                .putString("pw", android.util.Base64.encodeToString(encrypted, android.util.Base64.NO_WRAP))
+                .putBoolean("technician", technician)
+                .apply()
+        }
+    }
+
+    // email, password, technician — or null when nothing is saved
+    fun load(c: android.content.Context): Triple<String, String, Boolean>? = runCatching {
+        val p = p(c)
+        val email = p.getString("email", null) ?: return null
+        val iv = android.util.Base64.decode(p.getString("iv", null) ?: return null, android.util.Base64.NO_WRAP)
+        val pw = android.util.Base64.decode(p.getString("pw", null) ?: return null, android.util.Base64.NO_WRAP)
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key(), javax.crypto.spec.GCMParameterSpec(128, iv))
+        Triple(email, String(cipher.doFinal(pw), Charsets.UTF_8), p.getBoolean("technician", false))
+    }.getOrNull()
+
+    fun clear(c: android.content.Context) { p(c).edit().clear().apply() }
+}
+
+// Keeps the last server answers in memory so screens open instantly; refreshes after 60 s.
+private object AppCache {
+    private const val FRESH_MS = 60_000L
+    private var beacons: Pair<Long, List<RegisteredBeacon>>? = null
+    private var places: Pair<Long, List<ServerDestination>>? = null
+    private var graph: Pair<Long, RoutingGraph>? = null
+    private fun now() = android.os.SystemClock.elapsedRealtime()
+
+    fun peekBeacons() = beacons?.second
+    fun peekPlaces() = places?.second
+    fun peekGraph() = graph?.second
+
+    suspend fun beacons(force: Boolean = false): List<RegisteredBeacon> {
+        val c = beacons
+        if (!force && c != null && now() - c.first < FRESH_MS) return c.second
+        return requestRegisteredBeacons().also { beacons = now() to it }
+    }
+    suspend fun places(force: Boolean = false): List<ServerDestination> {
+        val c = places
+        if (!force && c != null && now() - c.first < FRESH_MS) return c.second
+        return requestDestinations("").also { places = now() to it }
+    }
+    suspend fun graph(force: Boolean = false): RoutingGraph {
+        val c = graph
+        if (!force && c != null && now() - c.first < FRESH_MS) return c.second
+        return requestRoutingGraph().also { graph = now() to it }
+    }
+    // Load everything in the background so Search and navigation open without waiting
+    suspend fun prefetch() {
+        runCatching { places() }
+        runCatching { graph() }
+        runCatching { beacons() }
+    }
+    fun clear() { beacons = null; places = null; graph = null }
+}
+
+// ───────────── Home: "around you" radar ─────────────
+// You are in the middle. Rings show distance. When 2+ beacons are heard, beacons are drawn in
+// their real direction (rotating with you once the compass is set); otherwise distance only.
+
+@Composable
+private fun RadarView(
+    pins: List<CorridorPin>, arrivedId: Long?, selectedId: Long?,
+    heading: Double?, mapHeading: Double?, mirrored: Boolean,
+    onSelect: (Long) -> Unit, onOpen: (RegisteredBeacon) -> Unit
+) {
+    val heard = pins.filter { it.distance != null }
+    val pos = if (heard.size >= 2) estimatePosition(heard.map { it.beacon to it.distance!! }) else null
+    val mode = when {
+        pos == null -> 0                                  // distance only
+        heading != null && mapHeading != null -> 2        // rotates with you
+        else -> 1                                         // map view
+    }
+    val maxMetres = 15.0
+    val rings = if (UnitPrefs.feet) listOf(3.0, 10.0, 20.0, 40.0).map { it / FT_PER_M } else listOf(1.0, 3.0, 5.0, 10.0)
+    val transition = rememberInfiniteTransition(label = "radar")
+    val pulse by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(1600), RepeatMode.Restart), label = "pulse")
+    val ringPaint = remember {
+        android.graphics.Paint().apply { isAntiAlias = true; color = 0xFF8C99B0.toInt(); textAlign = android.graphics.Paint.Align.LEFT }
+    }
+    val nearestId = heard.minByOrNull { it.distance!! }?.beacon?.id
+    val order = pins.map { it.beacon.id }
+
+    Column(Modifier.fillMaxSize()) {
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            val density = LocalDensity.current
+            val wPx = constraints.maxWidth.toFloat()
+            val hPx = constraints.maxHeight.toFloat()
+            val cx = wPx / 2f
+            val cy = hPx / 2f
+            val margin = with(density) { 30.dp.toPx() }
+            val radiusPx = (kotlin.math.min(wPx, hPx) / 2f - margin).coerceAtLeast(40f)
+            val minR = with(density) { 40.dp.toPx() }          // keeps pins off the "you" dot
+            fun rFor(d: Double): Float =
+                (minR + (radiusPx - minR) * kotlin.math.sqrt(d.coerceIn(0.0, maxMetres) / maxMetres)).toFloat()
+
+            Canvas(Modifier.fillMaxSize()) {
+                ringPaint.textSize = 11.sp.toPx()
+                if (mode == 2) {
+                    val cone = androidx.compose.ui.graphics.Path().apply {
+                        moveTo(cx, cy)
+                        arcTo(androidx.compose.ui.geometry.Rect(cx - radiusPx, cy - radiusPx, cx + radiusPx, cy + radiusPx), -115f, 50f, false)
+                        close()
+                    }
+                    drawPath(cone, Blue.copy(alpha = 0.10f))
+                }
+                // solid background disc so the radar reads as one clear object
+                drawCircle(Color(0xFFF3F6FB), radiusPx, Offset(cx, cy))
+                rings.forEach { m ->
+                    val r = rFor(m)
+                    drawCircle(Color(0xFFCFD8E6), r, Offset(cx, cy),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f))))
+                    val label = if (UnitPrefs.feet) "${kotlin.math.round(m * FT_PER_M).toInt()} ft" else "${m.toInt()} m"
+                    // label on the lower-right of each ring, away from most pins
+                    val lx = cx + r * 0.71f + 3.dp.toPx()
+                    val ly = cy + r * 0.71f + 4.dp.toPx()
+                    if (lx < size.width - 24.dp.toPx()) drawContext.canvas.nativeCanvas.drawText(label, lx, ly, ringPaint)
+                }
+                drawCircle(Blue.copy(alpha = 0.28f * (1f - pulse)), 14.dp.toPx() + 30.dp.toPx() * pulse, Offset(cx, cy))
+                drawCircle(Color.White, 14.dp.toPx(), Offset(cx, cy))
+                drawCircle(Blue, 10.dp.toPx(), Offset(cx, cy))
+            }
+
+            // 1) where each pin wants to be
+            val targets = LinkedHashMap<Long, Pair<Float, Float>>()
+            heard.forEach { p ->
+                val angle: Double = when (mode) {
+                    2 -> relDeg(mapToBearing(p.beacon.x - pos!!.first, p.beacon.y - pos.second, mapHeading!!, mirrored), heading!!)
+                    1 -> {
+                        val dx = p.beacon.x - pos!!.first
+                        val dy = p.beacon.y - pos.second
+                        90.0 - Math.toDegrees(kotlin.math.atan2(if (mirrored) -dy else dy, dx))
+                    }
+                    else -> order.indexOf(p.beacon.id) * 360.0 / order.size.coerceAtLeast(1) + 30.0
+                }
+                val r = rFor(p.distance!!)
+                val rad = Math.toRadians(angle)
+                targets[p.beacon.id] = (cx + r * kotlin.math.sin(rad)).toFloat() to (cy - r * kotlin.math.cos(rad)).toFloat()
+            }
+            // 2) push apart pins that would overlap (a few relaxation passes)
+            val minGap = with(density) { 64.dp.toPx() }
+            val ids = targets.keys.toList()
+            repeat(6) {
+                for (i in ids.indices) for (j in i + 1 until ids.size) {
+                    val (ax0, ay0) = targets.getValue(ids[i])
+                    val (bx0, by0) = targets.getValue(ids[j])
+                    var dx = bx0 - ax0; var dy = by0 - ay0
+                    var dist = kotlin.math.sqrt(dx * dx + dy * dy)
+                    if (dist < 0.5f) { dx = 1f; dy = 0f; dist = 1f }
+                    if (dist < minGap) {
+                        val push = (minGap - dist) / 2f
+                        val ux = dx / dist; val uy = dy / dist
+                        targets[ids[i]] = (ax0 - ux * push) to (ay0 - uy * push)
+                        targets[ids[j]] = (bx0 + ux * push) to (by0 + uy * push)
+                    }
+                }
+            }
+
+            val pinHalfW = with(density) { 48.dp.toPx() }
+            val topLimit = with(density) { 18.dp.toPx() }
+            val bottomLimit = hPx - with(density) { 46.dp.toPx() }
+            heard.forEach { p ->
+                key(p.beacon.id) {
+                    val (tx0, ty0) = targets.getValue(p.beacon.id)
+                    val tx = tx0.coerceIn(pinHalfW, (wPx - pinHalfW).coerceAtLeast(pinHalfW))
+                    val ty = ty0.coerceIn(topLimit, bottomLimit.coerceAtLeast(topLimit))
+                    val ax by animateFloatAsState(tx, spring(stiffness = Spring.StiffnessMediumLow), label = "pinX")
+                    val ay by animateFloatAsState(ty, spring(stiffness = Spring.StiffnessMediumLow), label = "pinY")
+                    RadarPin(
+                        p, nearest = p.beacon.id == nearestId, arrived = p.beacon.id == arrivedId,
+                        selected = p.beacon.id == selectedId,
+                        modifier = Modifier.width(96.dp).offset(
+                            x = with(density) { ax.toDp() } - 48.dp,
+                            y = with(density) { ay.toDp() } - 15.dp
+                        ),
+                        onClick = { onSelect(p.beacon.id) }, onOpen = { onOpen(p.beacon) }
+                    )
+                }
+            }
+        }
+        Text(
+            when (mode) {
+                2 -> "🧭 Rotates with you: the top is the way you're facing"
+                1 -> "Map view · set the compass in navigation to rotate with you"
+                else -> if (heard.isEmpty()) "Nearby beacons will appear around you"
+                else "Distance only · directions appear with 2+ beacons in range"
+            },
+            color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center, maxLines = 2,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+        )
+    }
+}
+
+@Composable
+private fun RadarPin(p: CorridorPin, nearest: Boolean, arrived: Boolean, selected: Boolean, modifier: Modifier,
+                     onClick: () -> Unit, onOpen: () -> Unit) {
+    val d = p.distance ?: return
+    val dotColor by animateColorAsState(when { arrived -> Green; nearest -> Blue; else -> Color(0xFF6B7A94) }, label = "radarDot")
+    val trend = when (p.trend) { -1 -> " ↓"; 1 -> " ↑"; else -> "" }
+    Column(modifier.clickable(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
+        PinDot(p.beacon.minor, dotColor, nearest)
+        Column(
+            Modifier.padding(top = 3.dp).shadow(2.dp, RoundedCornerShape(8.dp))
+                .background(if (selected) LightBlue else Color.White, RoundedCornerShape(8.dp))
+                .border(1.dp, if (nearest) Blue else Color(0xFFE3E8F0), RoundedCornerShape(8.dp))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(p.beacon.label, color = Ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+            Text(corridorDistanceText(d) + trend, color = Muted, fontSize = 10.sp, maxLines = 1)
+            if (selected) Text("Open ›", color = Blue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clickable(onClick = onOpen).padding(2.dp))
+        }
+    }
+}
+
+// Clear list under the radar: every beacon in range, nearest first
+@Composable
+private fun NearbyList(pins: List<CorridorPin>, arrivedId: Long?, onOpen: (RegisteredBeacon) -> Unit) {
+    val heard = pins.filter { it.distance != null }.sortedBy { it.distance }
+    if (heard.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionHeader("Nearby")
+        heard.forEachIndexed { i, p ->
+            val d = p.distance!!
+            val color = when { p.beacon.id == arrivedId -> Green; i == 0 -> Blue; else -> Color(0xFF6B7A94) }
+            Row(
+                Modifier.fillMaxWidth().shadow(1.dp, RoundedCornerShape(14.dp))
+                    .background(Color.White, RoundedCornerShape(14.dp)).clickable { onOpen(p.beacon) }.padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PinDot(p.beacon.minor, color, i == 0)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(p.beacon.label, color = Ink, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        when (p.trend) { -1 -> "Getting closer"; 1 -> "Moving away"; else -> if (i == 0) "Closest to you" else "In range" },
+                        color = Muted, fontSize = 12.sp
+                    )
+                }
+                Text(corridorDistanceText(d), color = Ink, fontWeight = FontWeight.Bold)
+                Icon(Icons.Default.ChevronRight, null, tint = Muted)
+            }
+        }
+    }
+}
+
+// ───────────── Home: 3D map of the floor ─────────────
+// A tilted 3D view of the room: floor, low walls, paths, places standing as pins, beacons,
+// and YOU as an arrow on the floor. With the compass set, the map turns with you
+// ("Follow"), like car navigation. Everything is drawn from the database coordinates.
+
+private val map3dIconTypes = listOf(
+    "GATE", "CHECK_IN", "WC", "ELEVATOR", "ESCALATOR", "STAIRS", "EXIT", "ENTRANCE", "INFORMATION",
+    "FOOD", "SHOP", "ATM", "PARKING", "SECURITY", "BAGGAGE_CLAIM", "OTHER"
+)
+
+@Composable
+private fun Map3DView(
+    graph: RoutingGraph?, places: List<ServerDestination>, beacons: List<RegisteredBeacon>,
+    pins: List<CorridorPin>, floorId: Long?, heading: Double?, mapHeading: Double?, mirrored: Boolean,
+    onPlace: (ServerDestination) -> Unit
+) {
+    val painters = map3dIconTypes.associateWith { androidx.compose.ui.graphics.vector.rememberVectorPainter(placeIcon(it)) }
+    val fallbackPainter = androidx.compose.ui.graphics.vector.rememberVectorPainter(Icons.Default.Place)
+
+    // ── data on this floor (y flipped once if the map is mirrored, so the maths stays standard) ──
+    fun fy(y: Double) = if (mirrored) -y else y
+    val nodes = graph?.nodes?.filter { floorId == null || it.floorId == floorId }.orEmpty()
+    val nodeById = nodes.associateBy { it.id }
+    val edges = graph?.edges.orEmpty()
+        .filter { it.from in nodeById && it.to in nodeById }
+        .distinctBy { minOf(it.from, it.to) to maxOf(it.from, it.to) }
+    val floorBeacons = beacons.filter { floorId == null || it.floorId == floorId }
+    val floorPlaces = places.filter { (floorId == null || it.floorId == floorId) && it.navigationNodeId in nodeById }
+
+    val xs = nodes.map { it.x } + floorBeacons.map { it.x }
+    val ys = nodes.map { fy(it.y) } + floorBeacons.map { fy(it.y) }
+    if (xs.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Loading the map…", color = Muted) }
+        return
+    }
+    val minX = xs.min() - 0.5; val maxX = xs.max() + 0.5
+    val minY = ys.min() - 0.5; val maxY = ys.max() + 0.5
+
+    // ── you: position and facing ──
+    val heard = pins.filter { it.distance != null }
+    val rawPos = when {
+        heard.size >= 2 -> estimatePosition(heard.map { it.beacon to it.distance!! })
+        heard.size == 1 && heard[0].distance!! < 1.5 -> heard[0].beacon.x to heard[0].beacon.y
+        else -> null
+    }
+    val pos = rawPos?.let { (x, y) -> x.coerceIn(minX, maxX) to fy(y).coerceIn(minY, maxY) }
+    val compassReady = heading != null && mapHeading != null
+    var follow by remember { mutableStateOf(true) }
+    val following = follow && compassReady && pos != null
+    val facing: Double? = if (compassReady) normDeg(mapHeading!! - heading!!) else null   // degrees CCW from +x
+
+    // view rotation: follow = the way you face points up; overview = from the entrance, looking along +x
+    val targetRot = 90.0 - (if (following) facing!! else 0.0)
+    var unwrapped by remember { mutableStateOf(targetRot.toFloat()) }
+    LaunchedEffect(targetRot) { unwrapped += relDeg(targetRot, unwrapped.toDouble()).toFloat() }
+    val rot by animateFloatAsState(unwrapped, tween(250), label = "mapRot")
+    val px by animateFloatAsState((pos?.first ?: (minX + maxX) / 2).toFloat(), tween(450), label = "posX")
+    val py by animateFloatAsState((pos?.second ?: (minY + maxY) / 2).toFloat(), tween(450), label = "posY")
+
+    // pinch to zoom, drag to move, double-tap to reset
+    var userZoom by remember { mutableStateOf(1f) }
+    var pan by remember { mutableStateOf(Offset.Zero) }
+
+    val transition = rememberInfiniteTransition(label = "map3d")
+    val pulse by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(1800), RepeatMode.Restart), label = "pulse3d")
+    val labelPaint = remember { android.graphics.Paint().apply { isAntiAlias = true; color = 0xFF071027.toInt(); isFakeBoldText = true } }
+    val beaconPaint = remember {
+        android.graphics.Paint().apply { isAntiAlias = true; color = android.graphics.Color.WHITE; textAlign = android.graphics.Paint.Align.CENTER; isFakeBoldText = true }
+    }
+    val heads = remember { ArrayList<Pair<Offset, ServerDestination>>() }
+
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            Canvas(
+                Modifier.fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, panChange, zoomChange, _ ->
+                            userZoom = (userZoom * zoomChange).coerceIn(0.6f, 4f)
+                            pan += panChange
+                        }
+                    }
+                    .pointerInput(floorPlaces) {
+                        detectTapGestures(
+                            onDoubleTap = { userZoom = 1f; pan = Offset.Zero },
+                            onTap = { tap ->
+                                val hit = heads.minByOrNull { (o, _) -> (o - tap).getDistance() }
+                                if (hit != null && (hit.first - tap).getDistance() < 36.dp.toPx()) onPlace(hit.second)
+                            }
+                        )
+                    }
+            ) {
+                // ── camera: tilted 3D view (orthographic, so the whole room stays large and undistorted) ──
+                val elevation = Math.toRadians(52.0)
+                val sinE = kotlin.math.sin(elevation); val cosE = kotlin.math.cos(elevation)
+                val cxMap = if (following) px.toDouble() else (minX + maxX) / 2
+                val cyMap = if (following) py.toDouble() else (minY + maxY) / 2
+                val corners = listOf(minX to minY, maxX to minY, maxX to maxY, minX to maxY)
+                val tallest = 1.3
+                val pad = 12.dp.toPx()
+                val rr = Math.toRadians(rot.toDouble())
+                val cosR = kotlin.math.cos(rr); val sinR = kotlin.math.sin(rr)
+                fun uv(x: Double, y: Double): Pair<Double, Double> {
+                    val dx = x - cxMap; val dy = y - cyMap
+                    return (dx * cosR - dy * sinR) to (dx * sinR + dy * cosR)      // right, forward
+                }
+                val scale: Double
+                val originX: Float
+                val originY: Float
+                if (following) {
+                    // navigation style: about 4.5 m around you, you in the middle
+                    val viewR = 4.5
+                    scale = kotlin.math.min(
+                        (size.width - 2 * pad) / (2 * viewR),
+                        (size.height - 2 * pad) / (2 * viewR * sinE + tallest * cosE)
+                    ) * userZoom
+                    originX = size.width / 2 + pan.x
+                    originY = (size.height / 2 + tallest * cosE * scale / 2).toFloat() + pan.y
+                } else {
+                    // overview: the whole room fills the box, seen from the entrance
+                    val us = corners.map { (x, y) -> uv(x, y).first }
+                    val vs = corners.map { (x, y) -> uv(x, y).second }
+                    scale = kotlin.math.min(
+                        (size.width - 2 * pad) / (us.max() - us.min()),
+                        (size.height - 2 * pad) / ((vs.max() - vs.min()) * sinE + tallest * cosE)
+                    ) * userZoom
+                    originX = (size.width / 2 - (us.max() + us.min()) / 2 * scale).toFloat() + pan.x
+                    originY = (size.height / 2 + (vs.max() + vs.min()) / 2 * sinE * scale + tallest * cosE * scale / 2).toFloat() + pan.y
+                }
+                fun p(x: Double, y: Double, z: Double = 0.0): Offset {
+                    val (u, v) = uv(x, y)
+                    return Offset((originX + u * scale).toFloat(), (originY - (v * sinE + z * cosE) * scale).toFloat())
+                }
+                fun far(x: Double, y: Double) = uv(x, y).second
+                fun floorPoly(pts: List<Pair<Double, Double>>, z: Double = 0.0) = androidx.compose.ui.graphics.Path().apply {
+                    pts.forEachIndexed { i, (x, y) -> val o = p(x, y, z); if (i == 0) moveTo(o.x, o.y) else lineTo(o.x, o.y) }
+                    close()
+                }
+                fun disk(x: Double, y: Double, r: Double, z: Double = 0.0) =
+                    floorPoly((0 until 20).map { i -> val a = i * Math.PI * 2 / 20; (x + r * kotlin.math.cos(a)) to (y + r * kotlin.math.sin(a)) }, z)
+
+                // ── floor slab with a soft shadow ──
+                val slab = floorPoly(corners)
+                translate(0f, 7.dp.toPx()) { drawPath(slab, Color(0xFF0B1B3A).copy(alpha = 0.10f)) }
+                drawPath(slab, Color.White)
+                var gx = kotlin.math.ceil(minX)
+                while (gx < maxX) { drawLine(Color(0xFFEFF2F7), p(gx, minY), p(gx, maxY), 1f); gx += 1.0 }
+                var gy = kotlin.math.ceil(minY)
+                while (gy < maxY) { drawLine(Color(0xFFEFF2F7), p(minX, gy), p(maxX, gy), 1f); gy += 1.0 }
+
+                // ── corridors: real-width bands on the floor ──
+                val half = 0.55
+                edges.forEach { e ->
+                    val a = nodeById.getValue(e.from); val b = nodeById.getValue(e.to)
+                    val ax = a.x; val ay = fy(a.y); val bx = b.x; val by = fy(b.y)
+                    val len = kotlin.math.hypot(bx - ax, by - ay).coerceAtLeast(0.01)
+                    val nx = -(by - ay) / len * half; val ny = (bx - ax) / len * half
+                    val band = floorPoly(listOf(ax + nx to ay + ny, bx + nx to by + ny, bx - nx to by - ny, ax - nx to ay - ny))
+                    drawPath(band, if (e.accessible) Color(0xFFE4EBF6) else Color(0xFFF7E6D6))
+                }
+                nodes.forEach { n -> drawPath(disk(n.x, fy(n.y), half), Color(0xFFE4EBF6)) }
+                edges.filter { !it.accessible }.forEach { e ->                      // steps: little stripes
+                    val a = nodeById.getValue(e.from); val b = nodeById.getValue(e.to)
+                    for (i in 1..4) {
+                        val t = i / 5.0
+                        val x = a.x + (b.x - a.x) * t; val y = fy(a.y) + (fy(b.y) - fy(a.y)) * t
+                        val len = kotlin.math.hypot(b.x - a.x, fy(b.y) - fy(a.y)).coerceAtLeast(0.01)
+                        val nx = -(fy(b.y) - fy(a.y)) / len * half; val ny = (b.x - a.x) / len * half
+                        drawLine(Color(0xFFE0B48F), p(x + nx, y + ny), p(x - nx, y - ny), 2.dp.toPx())
+                    }
+                }
+
+                // ── walls: far walls solid, near walls see-through so they never hide anything ──
+                val wallH = 0.9
+                val cMid = uv((minX + maxX) / 2, (minY + maxY) / 2).second
+                (0 until 4).map { i -> corners[i] to corners[(i + 1) % 4] }
+                    .sortedByDescending { (a, b) -> far((a.first + b.first) / 2, (a.second + b.second) / 2) }
+                    .forEach { (a, b) ->
+                        val isFar = far((a.first + b.first) / 2, (a.second + b.second) / 2) > cMid
+                        val face = androidx.compose.ui.graphics.Path().apply {
+                            val p1 = p(a.first, a.second); val p2 = p(b.first, b.second)
+                            val p3 = p(b.first, b.second, wallH); val p4 = p(a.first, a.second, wallH)
+                            moveTo(p1.x, p1.y); lineTo(p2.x, p2.y); lineTo(p3.x, p3.y); lineTo(p4.x, p4.y); close()
+                        }
+                        drawPath(face, if (isFar) Color(0xFFDCE3EE) else Color(0xFFDCE3EE).copy(alpha = 0.25f))
+                        drawLine(if (isFar) Color(0xFFAFBCD1) else Color(0xFFAFBCD1).copy(alpha = 0.5f),
+                            p(a.first, a.second, wallH), p(b.first, b.second, wallH), 3.dp.toPx(), cap = StrokeCap.Round)
+                    }
+
+                // ── standing things, drawn far to near ──
+                heads.clear()
+                val headR = (scale * 0.30).toFloat().coerceIn(12.dp.toPx(), 21.dp.toPx())
+                data class Item(val depth: Double, val draw: () -> Unit)
+                val items = mutableListOf<Item>()
+
+                floorPlaces.forEach { d ->
+                    val n = nodeById.getValue(d.navigationNodeId)
+                    val x = n.x; val y = fy(n.y)
+                    items += Item(far(x, y)) {
+                        val base = p(x, y); val top = p(x, y, 1.05)
+                        val color = placeColor(d.type)
+                        drawPath(disk(x, y, 0.22), Color.Black.copy(alpha = 0.12f))
+                        drawLine(color, base, top, 3.dp.toPx(), cap = StrokeCap.Round)
+                        drawCircle(Color.Black.copy(alpha = 0.12f), headR + 3.dp.toPx(), top + Offset(0f, 2.dp.toPx()))
+                        drawCircle(Color.White, headR + 2.5.dp.toPx(), top)
+                        drawCircle(color, headR, top)
+                        val iconSize = headR * 1.15f
+                        val painter = painters[d.type] ?: fallbackPainter
+                        translate(top.x - iconSize / 2, top.y - iconSize / 2) {
+                            with(painter) {
+                                draw(androidx.compose.ui.geometry.Size(iconSize, iconSize),
+                                    colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(Color.White))
+                            }
+                        }
+                        heads += top to d
+                    }
+                }
+                floorBeacons.forEach { b ->
+                    val x = b.x; val y = fy(b.y)
+                    val live = heard.any { it.beacon.id == b.id }
+                    items += Item(far(x, y)) {
+                        val top = p(x, y, 1.6)
+                        val c = if (live) Green else Color(0xFFA3AFC2)
+                        drawLine(c.copy(alpha = 0.5f), p(x, y), top, 1.5.dp.toPx())
+                        val r = 8.dp.toPx()
+                        if (live) drawCircle(c.copy(alpha = 0.25f * (1f - pulse)), r + 10.dp.toPx() * pulse, top)
+                        drawCircle(Color.White, r + 2.dp.toPx(), top)
+                        drawCircle(c, r, top)
+                        beaconPaint.textSize = 9.sp.toPx()
+                        drawContext.canvas.nativeCanvas.drawText("${b.minor}", top.x, top.y + 3.dp.toPx(), beaconPaint)
+                    }
+                }
+                if (pos != null) {
+                    val x = px.toDouble(); val y = py.toDouble()
+                    items += Item(far(x, y) - 0.05) {
+                        drawPath(disk(x, y, 0.4 + 0.9 * pulse), Blue.copy(alpha = 0.25f * (1f - pulse)))
+                        drawPath(disk(x, y, 0.45), Blue.copy(alpha = 0.12f))
+                        if (facing != null) {
+                            val fa = Math.toRadians(facing)
+                            val fx = kotlin.math.cos(fa); val fyv = kotlin.math.sin(fa)
+                            val sx = -fyv; val sy = fx
+                            val shape = listOf(
+                                (x + fx * 0.75) to (y + fyv * 0.75),
+                                (x - fx * 0.4 + sx * 0.45) to (y - fyv * 0.4 + sy * 0.45),
+                                (x - fx * 0.15) to (y - fyv * 0.15),
+                                (x - fx * 0.4 - sx * 0.45) to (y - fyv * 0.4 - sy * 0.45)
+                            )
+                            translate(0f, 3.dp.toPx()) { drawPath(floorPoly(shape, 0.02), Color.Black.copy(alpha = 0.18f)) }
+                            val arrow = floorPoly(shape, 0.02)
+                            drawPath(arrow, Color.White, style = androidx.compose.ui.graphics.drawscope.Stroke(5.dp.toPx(),
+                                join = androidx.compose.ui.graphics.StrokeJoin.Round))
+                            drawPath(arrow, Blue)
+                        } else {
+                            val c = p(x, y)
+                            drawCircle(Color.White, 12.dp.toPx(), c)
+                            drawCircle(Blue, 9.dp.toPx(), c)
+                        }
+                    }
+                }
+                items.sortedByDescending { it.depth }.forEach { it.draw() }
+
+                // ── labels on top; nearer places win when two would overlap ──
+                labelPaint.textSize = 12.sp.toPx()
+                val taken = mutableListOf<androidx.compose.ui.geometry.Rect>()
+                val labels = mutableListOf<Triple<androidx.compose.ui.geometry.Rect, String, Color>>()
+                floorPlaces.sortedBy { d -> nodeById.getValue(d.navigationNodeId).let { far(it.x, fy(it.y)) } }.forEach { d ->
+                    val n = nodeById.getValue(d.navigationNodeId)
+                    val top = p(n.x, fy(n.y), 1.05)
+                    val w = labelPaint.measureText(d.name) + 14.dp.toPx()
+                    val h = 20.dp.toPx()
+                    val rect = androidx.compose.ui.geometry.Rect(top.x - w / 2, top.y - headR - h - 5.dp.toPx(), top.x + w / 2, top.y - headR - 5.dp.toPx())
+                    if (taken.none { it.inflate(2.dp.toPx()).overlaps(rect) }) { taken += rect; labels += Triple(rect, d.name, placeColor(d.type)) }
+                }
+                labels.forEach { (rect, name, color) ->
+                    drawRoundRect(Color.Black.copy(alpha = 0.10f), rect.topLeft + Offset(0f, 2.dp.toPx()), rect.size,
+                        androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()))
+                    drawRoundRect(Color.White, rect.topLeft, rect.size, androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()))
+                    drawRoundRect(color, rect.topLeft, androidx.compose.ui.geometry.Size(4.dp.toPx(), rect.height),
+                        androidx.compose.ui.geometry.CornerRadius(2.dp.toPx()))
+                    drawContext.canvas.nativeCanvas.drawText(name, rect.left + 8.dp.toPx(), rect.bottom - 6.dp.toPx(), labelPaint)
+                }
+            }
+
+            // ── controls ──
+            Row(Modifier.align(Alignment.TopEnd).padding(10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (userZoom != 1f || pan != Offset.Zero) MapChip(Icons.Default.CenterFocusStrong, "Reset") { userZoom = 1f; pan = Offset.Zero }
+                if (compassReady && pos != null) MapChip(if (follow) Icons.Default.Navigation else Icons.Default.Map,
+                    if (follow) "Follow" else "Overview") { follow = !follow }
+            }
+            Column(Modifier.align(Alignment.BottomEnd).padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                MapRoundButton(Icons.Default.Add, "Zoom in") { userZoom = (userZoom * 1.3f).coerceAtMost(4f) }
+                MapRoundButton(Icons.Default.Remove, "Zoom out") { userZoom = (userZoom / 1.3f).coerceAtLeast(0.6f) }
+            }
+        }
+        Text(
+            when {
+                pos == null -> "Walk near the beacons to see where you are · tap a place to go there"
+                !compassReady -> "Set the compass in navigation so the arrow shows your direction"
+                following -> "The map turns with you · pinch to zoom · tap a place to go there"
+                else -> "Overview · pinch to zoom · tap a place to go there"
+            },
+            color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center, maxLines = 2,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+        )
+    }
+}
+
+@Composable
+private fun MapChip(icon: ImageVector, text: String, onClick: () -> Unit) {
+    Row(
+        Modifier.shadow(2.dp, RoundedCornerShape(50)).clip(RoundedCornerShape(50)).background(Color.White)
+            .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, tint = Blue, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(text, color = Blue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun MapRoundButton(icon: ImageVector, description: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(40.dp).shadow(3.dp, CircleShape).clip(CircleShape).background(Color.White).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) { Icon(icon, description, tint = Ink) }
+}
+
+// ───────────── 3D road view (Home and navigation) ─────────────
+// A road in perspective going into the distance, you as a 3D arrow on it that turns with the
+// compass, beacons/places standing on the left and right at their real distance, and the road
+// bending where the next turn is.
+
+private data class RoadSideItem(
+    val id: Long, val label: String, val badge: String,
+    val s: Double,          // metres along the road from you
+    val side: Int,          // -1 left, +1 right, 0 on the road (destination)
+    val color: Color, val live: Boolean = true
+)
+
+// Navigation settings, saved on the phone
+private object NavPrefs {
+    private const val PREFS = "airnav_nav"
+    var keepScreenOn by mutableStateOf(true)
+        private set
+    var walkSpeed by mutableStateOf(1.2)            // metres per second, used for "about 20 s"
+        private set
+    var roadBeacons by mutableStateOf(true)         // show beacons along the road
+        private set
+    var marker by mutableStateOf("both")             // how "you" look on the road: both | arrow | dot
+        private set
+    fun setMarker(c: android.content.Context, m: String) { marker = m; p(c).edit().putString("marker", m).apply() }
+    private fun p(c: android.content.Context) = c.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+    fun load(c: android.content.Context) {
+        val p = p(c)
+        keepScreenOn = p.getBoolean("keep_screen_on", true)
+        walkSpeed = p.getFloat("walk_speed", 1.2f).toDouble()
+        roadBeacons = p.getBoolean("road_beacons", true)
+        marker = p.getString("marker", "both") ?: "both"
+    }
+    fun update(c: android.content.Context, keepScreenOn: Boolean = this.keepScreenOn,
+               walkSpeed: Double = this.walkSpeed, roadBeacons: Boolean = this.roadBeacons) {
+        this.keepScreenOn = keepScreenOn; this.walkSpeed = walkSpeed; this.roadBeacons = roadBeacons
+        p(c).edit().putBoolean("keep_screen_on", keepScreenOn).putFloat("walk_speed", walkSpeed.toFloat())
+            .putBoolean("road_beacons", roadBeacons).apply()
+    }
+}
+
+@Composable
+private fun RoadBanner(icon: ImageVector?, title: String, subtitle: String, color: Color,
+                       loading: Boolean = false, onClick: (() -> Unit)? = null) {
+    val bg by animateColorAsState(color, label = "bannerBg")
+    Row(
+        Modifier.fillMaxWidth().shadow(4.dp, RoundedCornerShape(22.dp)).clip(RoundedCornerShape(22.dp)).background(bg)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(60.dp).background(Color.White.copy(alpha = .18f), RoundedCornerShape(16.dp)), contentAlignment = Alignment.Center) {
+            if (loading) CircularProgressIndicator(Modifier.size(28.dp), color = Color.White, strokeWidth = 3.dp)
+            else if (icon != null) Icon(icon, null, tint = Color.White, modifier = Modifier.size(40.dp))
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = Color.White.copy(alpha = .92f), fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+// Small switch on the road: Dot + arrow / Arrow / Dot
+@Composable
+private fun MarkerToggle(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    Row(modifier.background(Color.White.copy(alpha = 0.92f), RoundedCornerShape(50)).padding(3.dp)) {
+        listOf("both" to "Dot + arrow", "arrow" to "Arrow", "dot" to "Dot").forEach { (key, label) ->
+            val on = NavPrefs.marker == key
+            Text(label, fontSize = 12.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                color = if (on) Color.White else Ink,
+                modifier = Modifier.clip(RoundedCornerShape(50)).background(if (on) Blue else Color.Transparent)
+                    .clickable { NavPrefs.setMarker(context, key) }.padding(horizontal = 10.dp, vertical = 6.dp))
+        }
+    }
+}
+
+@Composable
+private fun RoadView(
+    arrowDeg: Float?,          // your facing relative to the road (+ = right); null = no compass
+    turnAt: Double?,           // metres ahead where the road bends
+    turnDir: Int,              // -1 left, +1 right, 0 straight road
+    items: List<RoadSideItem>,
+    walking: Boolean,
+    accent: Color,
+    marker: String = NavPrefs.marker   // both = blue dot with an arrow, arrow, dot
+) {
+    val transition = rememberInfiniteTransition(label = "road")
+    val flow by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Restart), label = "roadFlow")
+    val pulse by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(1600), RepeatMode.Restart), label = "roadPulse")
+    var unwrapped by remember { mutableStateOf(arrowDeg ?: 0f) }
+    LaunchedEffect(arrowDeg) { arrowDeg?.let { unwrapped += relDeg(it.toDouble(), unwrapped.toDouble()).toFloat() } }
+    val arrow by animateFloatAsState(unwrapped, tween(180), label = "roadArrow")
+    val turnS by animateFloatAsState((turnAt ?: 0.0).toFloat(), tween(400), label = "turnS")
+    val labelPaint = remember { android.graphics.Paint().apply { isAntiAlias = true; color = 0xFF071027.toInt(); isFakeBoldText = true } }
+    val subPaint = remember { android.graphics.Paint().apply { isAntiAlias = true; color = 0xFF5B6B85.toInt() } }
+    val badgePaint = remember {
+        android.graphics.Paint().apply { isAntiAlias = true; color = android.graphics.Color.WHITE; textAlign = android.graphics.Paint.Align.CENTER; isFakeBoldText = true }
+    }
+    val tickPaint = remember { android.graphics.Paint().apply { isAntiAlias = true; color = 0xFFFFFFFF.toInt(); textAlign = android.graphics.Paint.Align.CENTER } }
+    val hasTurn = turnAt != null && turnDir != 0
+
+    Canvas(Modifier.fillMaxSize()) {
+        val w = size.width; val h = size.height
+        val horizon = h * 0.16f
+        val pitch = Math.toRadians(30.0)
+        val cosP = kotlin.math.cos(pitch); val sinP = kotlin.math.sin(pitch)
+        val camBack = 2.6; val camH = 3.4
+        val focal = w * 0.85
+        val cy0 = horizon + focal * kotlin.math.tan(pitch)
+
+        fun proj(x: Double, y: Double, z: Double = 0.0): Offset? {
+            val dy = y + camBack; val dz = z - camH
+            val depth = dy * cosP - dz * sinP
+            if (depth < 0.4) return null
+            val vert = dy * sinP + dz * cosP
+            return Offset((w / 2 + focal * x / depth).toFloat(), (cy0 - focal * vert / depth).toFloat())
+        }
+        fun depthAt(y: Double) = (y + camBack) * cosP + camH * sinP
+
+        // the road's centre line: straight, then (optionally) a 90° bend
+        val radius = 1.8
+        val ts = turnS.toDouble().coerceAtLeast(0.8)
+        fun center(s: Double): Triple<Double, Double, Double> {            // x, y, heading (0 = forward, + = right)
+            if (!hasTurn || s <= ts) return Triple(0.0, s, 0.0)
+            val arc = radius * Math.PI / 2
+            val dir = turnDir.toDouble()
+            if (s <= ts + arc) {
+                val a = (s - ts) / radius
+                return Triple(dir * radius * (1 - kotlin.math.cos(a)), ts + radius * kotlin.math.sin(a), dir * a)
+            }
+            return Triple(dir * (radius + (s - ts - arc)), ts + radius, dir * Math.PI / 2)
+        }
+        fun at(s: Double, lateral: Double, z: Double = 0.0): Offset? {      // lateral + = left
+            val (x, y, hd) = center(s)
+            return proj(x - kotlin.math.cos(hd) * lateral, y + kotlin.math.sin(hd) * lateral, z)
+        }
+
+        // sky and ground
+        drawRect(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xFFCFE0FB), Color(0xFFF2F6FD)), 0f, horizon),
+            size = androidx.compose.ui.geometry.Size(w, horizon))
+        drawRect(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xFFE3E9F2), Color(0xFFCCD6E4)), horizon, h),
+            topLeft = Offset(0f, horizon), size = androidx.compose.ui.geometry.Size(w, h - horizon))
+
+        // samples along the road
+        val maxS = 45.0
+        val samples = buildList {
+            var s = -3.0
+            while (s <= maxS) { add(s); s += if (s < 6) 0.2 else if (s < 20) 0.5 else 1.5 }
+        }
+        fun band(halfW: Double, color: Color) {
+            val left = samples.mapNotNull { at(it, halfW) }
+            val right = samples.mapNotNull { at(it, -halfW) }
+            if (left.size < 2 || right.size < 2) return
+            val path = androidx.compose.ui.graphics.Path().apply {
+                moveTo(left[0].x, left[0].y); left.drop(1).forEach { lineTo(it.x, it.y) }
+                right.asReversed().forEach { lineTo(it.x, it.y) }; close()
+            }
+            drawPath(path, color)
+        }
+        fun edge(lateral: Double, color: Color, width: Float) {
+            val pts = samples.mapNotNull { at(it, lateral) }
+            if (pts.size < 2) return
+            val path = androidx.compose.ui.graphics.Path().apply { moveTo(pts[0].x, pts[0].y); pts.drop(1).forEach { lineTo(it.x, it.y) } }
+            drawPath(path, color, style = androidx.compose.ui.graphics.drawscope.Stroke(width, cap = StrokeCap.Round))
+        }
+        val half = 1.3
+        band(half + 0.45, Color(0xFFBFCADB))          // kerb
+        band(half, Color(0xFF4E596D))                 // walkway
+        edge(half, Color.White.copy(alpha = 0.9f), 3.dp.toPx())
+        edge(-half, Color.White.copy(alpha = 0.9f), 3.dp.toPx())
+
+        // dashed centre line: flows towards you while you walk
+        val phase = if (walking) flow * 2.0 else 0.0
+        var k = 0
+        while (true) {
+            val s0 = k * 2.0 - phase
+            if (s0 > maxS) break
+            if (s0 + 1.0 > 0.2) {
+                val a = at(s0.coerceAtLeast(0.2), 0.0); val b = at(s0 + 1.0, 0.0)
+                if (a != null && b != null) {
+                    val wd = (focal * 0.10 / depthAt(center(s0 + 0.5).second)).toFloat().coerceIn(1.5f, 12f)
+                    drawLine(Color.White.copy(alpha = 0.85f), a, b, wd, cap = StrokeCap.Round)
+                }
+            }
+            k++
+        }
+
+        // distance marks on the right kerb (10 ft or 3 m steps)
+        val stepM = if (UnitPrefs.feet) 10.0 / FT_PER_M else 3.0
+        var mark = stepM
+        while (mark < (if (hasTurn) ts else 18.0)) {
+            at(mark, -(half + 0.22))?.let { o ->
+                tickPaint.textSize = (focal * 0.22 / depthAt(mark)).toFloat().coerceIn(18f, 34f)
+                tickPaint.color = 0xFF5B6B85.toInt()
+                drawContext.canvas.nativeCanvas.drawText(
+                    if (UnitPrefs.feet) "${kotlin.math.round(mark * FT_PER_M).toInt()} ft" else "${mark.toInt()} m",
+                    o.x + 18.dp.toPx(), o.y, tickPaint)
+            }
+            mark += stepM
+        }
+
+        // things along the road, far ones first
+        val placedTags = mutableListOf<androidx.compose.ui.geometry.Rect>()
+        items.filter { it.s <= maxS }.sortedByDescending { it.s }.forEach { item ->
+            val lateral = when (item.side) { -1 -> half + 1.0; 1 -> -(half + 1.0); else -> 0.0 }
+            val base = at(item.s, lateral) ?: return@forEach
+            val top0 = at(item.s, lateral, if (item.side == 0) 1.9 else 1.6) ?: return@forEach
+            val kpm = (focal / depthAt(center(item.s).second)).toFloat()          // pixels per metre there
+            val fade = (1f - (item.s / maxS).toFloat() * 0.6f).coerceIn(0.35f, 1f)
+            val r = (kpm * 0.30f).coerceIn(9.dp.toPx(), 24.dp.toPx())
+            val top = Offset(top0.x.coerceIn(r + 6.dp.toPx(), w - r - 6.dp.toPx()), top0.y)   // keep the badge on screen
+            drawOval(Color.Black.copy(alpha = 0.15f * fade), Offset(base.x - r * 0.8f, base.y - r * 0.22f),
+                androidx.compose.ui.geometry.Size(r * 1.6f, r * 0.44f))
+            drawLine(item.color.copy(alpha = fade), base, top, (kpm * 0.05f).coerceIn(2f, 6f), cap = StrokeCap.Round)
+            if (item.live && item.side != 0) drawCircle(item.color.copy(alpha = 0.25f * (1f - pulse) * fade), r + 14.dp.toPx() * pulse, top)
+            drawCircle(Color.White.copy(alpha = fade), r + 2.5.dp.toPx(), top)
+            drawCircle(item.color.copy(alpha = fade), r, top)
+            badgePaint.textSize = r * (if (item.badge.length > 2) 0.62f else 0.95f)
+            drawContext.canvas.nativeCanvas.drawText(item.badge, top.x, top.y + r * 0.34f, badgePaint)
+            // name tag
+            labelPaint.textSize = (r * 0.95f).coerceIn(11.sp.toPx(), 15.sp.toPx())
+            subPaint.textSize = labelPaint.textSize * 0.82f
+            val dist = corridorDistanceText(item.s)
+            val tw = kotlin.math.max(labelPaint.measureText(item.label), subPaint.measureText(dist)) + 16.dp.toPx()
+            val th = labelPaint.textSize + subPaint.textSize + 12.dp.toPx()
+            val left = (top.x - tw / 2).coerceIn(4.dp.toPx(), w - tw - 4.dp.toPx())
+            var tagTop = top.y - r - th - 6.dp.toPx()
+            var guard = 0
+            while (guard++ < 6) {
+                val hit = placedTags.firstOrNull { it.overlaps(androidx.compose.ui.geometry.Rect(left, tagTop, left + tw, tagTop + th)) } ?: break
+                tagTop = hit.top - th - 4.dp.toPx()                     // stack above the tag it would cover
+            }
+            tagTop = tagTop.coerceAtLeast(2.dp.toPx())
+            placedTags += androidx.compose.ui.geometry.Rect(left, tagTop, left + tw, tagTop + th)
+            if (tagTop + th < top.y - r - 8.dp.toPx())
+                drawLine(item.color.copy(alpha = 0.5f * fade), Offset(top.x, top.y - r), Offset(top.x.coerceIn(left + 8.dp.toPx(), left + tw - 8.dp.toPx()), tagTop + th), 1.5.dp.toPx())
+            drawRoundRect(Color.Black.copy(alpha = 0.10f * fade), Offset(left, tagTop + 2.dp.toPx()),
+                androidx.compose.ui.geometry.Size(tw, th), androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()))
+            drawRoundRect(Color.White.copy(alpha = fade), Offset(left, tagTop),
+                androidx.compose.ui.geometry.Size(tw, th), androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()))
+            drawRoundRect(item.color.copy(alpha = fade), Offset(left, tagTop),
+                androidx.compose.ui.geometry.Size(4.dp.toPx(), th), androidx.compose.ui.geometry.CornerRadius(2.dp.toPx()))
+            labelPaint.alpha = (255 * fade).toInt(); subPaint.alpha = (255 * fade).toInt()
+            drawContext.canvas.nativeCanvas.drawText(item.label, left + 9.dp.toPx(), tagTop + labelPaint.textSize + 3.dp.toPx(), labelPaint)
+            drawContext.canvas.nativeCanvas.drawText(dist, left + 9.dp.toPx(), tagTop + th - 6.dp.toPx(), subPaint)
+            labelPaint.alpha = 255; subPaint.alpha = 255
+        }
+
+        // you: a 3D arrow lying on the road that turns with the compass
+        val ax0 = 0.0; val ay0 = 1.4
+        fun groundPoly(pts: List<Pair<Double, Double>>, z: Double): androidx.compose.ui.graphics.Path? {
+            val o = pts.map { (x, y) -> proj(x, y, z) ?: return null }
+            return androidx.compose.ui.graphics.Path().apply { moveTo(o[0].x, o[0].y); o.drop(1).forEach { lineTo(it.x, it.y) }; close() }
+        }
+        val ring = (0 until 28).map { i -> val a = i * Math.PI * 2 / 28; (ax0 + (0.6 + 0.9 * pulse) * kotlin.math.cos(a)) to (ay0 + (0.6 + 0.9 * pulse) * kotlin.math.sin(a)) }
+        groundPoly(ring, 0.0)?.let { drawPath(it, accent.copy(alpha = 0.30f * (1f - pulse))) }
+        val th = Math.toRadians(if (arrowDeg != null) arrow.toDouble() else 0.0)
+        val c = kotlin.math.cos(th); val sn = kotlin.math.sin(th)
+        fun arrowShape(k: Double) = listOf(0.0 to 0.95, -0.62 to -0.62, 0.0 to -0.28, 0.62 to -0.62)
+            .map { (x, y) -> (ax0 + k * (x * c + y * sn)) to (ay0 + k * (-x * sn + y * c)) }
+        fun disk(rad: Double) = (0 until 32).map { i -> val a = i * Math.PI * 2 / 32; (ax0 + rad * kotlin.math.cos(a)) to (ay0 + rad * kotlin.math.sin(a)) }
+        val dark = accent.copy(red = accent.red * 0.6f, green = accent.green * 0.6f, blue = accent.blue * 0.6f)
+        val outline = androidx.compose.ui.graphics.drawscope.Stroke(4.dp.toPx(), join = androidx.compose.ui.graphics.StrokeJoin.Round)
+        when (marker) {
+            "dot" -> {
+                groundPoly(disk(0.5), 0.0)?.let { drawPath(it, Color.Black.copy(alpha = 0.22f)) }
+                groundPoly(disk(0.5), 0.08)?.let { drawPath(it, Color.White, style = outline); drawPath(it, accent) }
+            }
+            "arrow" -> {
+                val shape = arrowShape(1.0)
+                groundPoly(shape, 0.0)?.let { drawPath(it, Color.Black.copy(alpha = 0.25f)) }   // shadow
+                groundPoly(shape, 0.10)?.let { drawPath(it, dark) }                              // side
+                groundPoly(shape, 0.18)?.let { drawPath(it, Color.White, style = outline); drawPath(it, accent) }
+            }
+            else -> {   // blue dot with a direction arrow on it (like a maps app)
+                if (arrowDeg != null) {
+                    // light "beam" showing where you face
+                    val beam = listOf(ax0 to ay0) + (0..10).map { i ->
+                        val a = Math.toRadians(-28.0 + i * 5.6)
+                        val ca = kotlin.math.cos(a); val sa = kotlin.math.sin(a)
+                        val bx = 2.2 * sa; val by = 2.2 * ca
+                        (ax0 + bx * c + by * sn) to (ay0 - bx * sn + by * c)
+                    }
+                    groundPoly(beam, 0.01)?.let { drawPath(it, accent.copy(alpha = 0.22f)) }
+                }
+                groundPoly(disk(0.62), 0.0)?.let { drawPath(it, Color.Black.copy(alpha = 0.22f)) }
+                groundPoly(disk(0.62), 0.08)?.let { drawPath(it, Color.White, style = outline); drawPath(it, accent) }
+                groundPoly(arrowShape(0.5), 0.14)?.let { drawPath(it, Color.White) }
+            }
+        }
+    }
+}
+
 // ───────────── Passenger: places & search ─────────────
 
 private enum class PlaceCategory(val label: String, val icon: ImageVector, val color: Color, val types: Set<String>) {
@@ -559,18 +3000,20 @@ private fun placeMatches(d: ServerDestination, q: String): Boolean {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DestinationSearchScreen(initialCategory: PlaceCategory, onBack: () -> Unit, onPick: (ServerDestination) -> Unit) {
-    var all by remember { mutableStateOf<List<ServerDestination>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
+    var all by remember { mutableStateOf(AppCache.peekPlaces() ?: emptyList()) }
+    var loading by remember { mutableStateOf(AppCache.peekPlaces() == null) }
     var error by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableStateOf(0) }
     var query by remember { mutableStateOf("") }
     var category by remember(initialCategory) { mutableStateOf(initialCategory) }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
+    val context = LocalContext.current
 
     LaunchedEffect(retry) {
-        loading = true; error = null
-        try { all = requestDestinations("") }
+        if (all.isEmpty()) loading = true
+        error = null
+        try { all = AppCache.places(force = retry > 0) }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { error = "Couldn't load places. Check the connection and try again." }
         finally { loading = false }
@@ -638,8 +3081,28 @@ private fun DestinationSearchScreen(initialCategory: PlaceCategory, onBack: () -
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (q.isEmpty() && category == PlaceCategory.All) {
+                    if (TripStore.saved.isNotEmpty()) {
+                        item { SectionHeader("Saved") }
+                        items(TripStore.saved, key = { "saved:" + destKey(it) }) { d ->
+                            PlaceRow(d) { keyboard?.hide(); TripStore.addRecent(context, d); onPick(d) }
+                        }
+                    }
+                    if (TripStore.recent.isNotEmpty()) {
+                        item {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.weight(1f)) { SectionHeader("Recent") }
+                                TextButton(onClick = { TripStore.clearRecent(context) }) { Text("Clear") }
+                            }
+                        }
+                        items(TripStore.recent, key = { "recent:" + destKey(it) }) { d ->
+                            PlaceRow(d) { keyboard?.hide(); TripStore.addRecent(context, d); onPick(d) }
+                        }
+                    }
+                    if (TripStore.saved.isNotEmpty() || TripStore.recent.isNotEmpty()) item { SectionHeader("All places") }
+                }
                 items(results, key = { "${it.kind}:${it.id}" }) { d ->
-                    PlaceRow(d) { keyboard?.hide(); onPick(d) }
+                    PlaceRow(d) { keyboard?.hide(); TripStore.addRecent(context, d); onPick(d) }
                 }
             }
         }
@@ -665,34 +3128,6 @@ private fun PlaceRow(d: ServerDestination, onClick: () -> Unit) {
         if (d.name.contains("accessible", ignoreCase = true))
             Icon(Icons.Default.Accessible, "Wheelchair accessible", tint = Blue, modifier = Modifier.padding(end = 4.dp))
         Icon(Icons.Default.ChevronRight, null, tint = Muted)
-    }
-}
-
-@Composable
-private fun DestinationScreen(d: ServerDestination?, onBack: () -> Unit) {
-    if (d == null) { LaunchedEffect(Unit) { onBack() }; return }
-    val color = placeColor(d.type)
-    Column(
-        Modifier.fillMaxSize().background(Color(0xFFF6F8FC)).verticalScroll(rememberScrollState()).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        IconButton(onClick = onBack, modifier = Modifier.offset(x = (-12).dp)) { Icon(Icons.Default.ArrowBack, "Back") }
-        Box(Modifier.size(84.dp).background(color.copy(alpha = .12f), CircleShape), contentAlignment = Alignment.Center) {
-            Icon(placeIcon(d.type), null, tint = color, modifier = Modifier.size(42.dp))
-        }
-        Text(d.name, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold, color = Ink)
-        Text("${placeTypeLabel(d.type)} · ${d.floorName}", color = Muted, fontSize = 16.sp)
-        if (d.name.contains("accessible", ignoreCase = true)) InfoChip("♿ Wheelchair accessible", Blue)
-        if (d.type == "EXIT") InfoChip("🚪 Emergency exits never use elevators", Color(0xFFE5484D))
-        Spacer(Modifier.height(8.dp))
-        Button(
-            onClick = { }, enabled = false,
-            modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(14.dp)
-        ) {
-            Icon(Icons.Default.Navigation, null); Spacer(Modifier.width(8.dp))
-            Text("Start navigation", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-        }
-        Text("Step-by-step directions are being added in the next update.", color = Muted, fontSize = 13.sp)
     }
 }
 
@@ -749,7 +3184,10 @@ private fun corridorMetres(filteredRssi: Double, txAt1m: Int): Double {
     return Math.pow(10.0, (tx - filteredRssi) / 25.0).coerceIn(0.2, 50.0)
 }
 
-private fun corridorDistanceText(d: Double): String = when {
+private fun corridorDistanceText(d: Double): String = if (UnitPrefs.feet) {
+    val ft = d * FT_PER_M
+    if (ft < 3.0) "< 3 ft" else String.format(java.util.Locale.US, "%.0f ft", ft)
+} else when {
     d < 1.0 -> "< 1 m"
     d < 10.0 -> String.format(java.util.Locale.US, "%.1f m", d)
     else -> String.format(java.util.Locale.US, "%.0f m", d)
@@ -758,20 +3196,34 @@ private fun corridorDistanceText(d: Double): String = when {
 @Composable
 private fun HomeScreen(onCategory: (PlaceType) -> Unit, onSearch: () -> Unit, onNavigate: (String) -> Unit,
                        onSignOut: () -> Unit, onLiveSignals: () -> Unit, onBeacon: (RegisteredBeacon) -> Unit,
-                       onProfile: () -> Unit, onQuick: (PlaceCategory) -> Unit = {}) {
-    var beacons by remember { mutableStateOf<List<RegisteredBeacon>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
+                       onProfile: () -> Unit, onQuick: (PlaceCategory) -> Unit = {},
+                       onGate: (ServerDestination) -> Unit = {}, onPlace: (ServerDestination) -> Unit = {}) {
+    var beacons by remember { mutableStateOf(AppCache.peekBeacons() ?: emptyList()) }
+    var loading by remember { mutableStateOf(AppCache.peekBeacons() == null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var reload by remember { mutableStateOf(0) }
     LaunchedEffect(reload) {
-        loading = true; loadError = null
-        try { beacons = requestRegisteredBeacons() }
+        if (beacons.isEmpty()) loading = true
+        loadError = null
+        try { beacons = AppCache.beacons(force = reload > 0) }
         catch (e: CancellationException) { throw e }
-        catch (_: Exception) { loadError = "Can't reach the server. Check Wi-Fi and that the backend is running." }
+        catch (_: Exception) { if (beacons.isEmpty()) loadError = "Can't reach the server. Check Wi-Fi and that the backend is running." }
         finally { loading = false }
+    }
+    var mapGraph by remember { mutableStateOf(AppCache.peekGraph()) }
+    var mapPlaces by remember { mutableStateOf(AppCache.peekPlaces() ?: emptyList()) }
+    LaunchedEffect(Unit) {
+        AppCache.prefetch()   // Search and navigation then open instantly
+        mapGraph = AppCache.peekGraph() ?: mapGraph
+        mapPlaces = AppCache.peekPlaces() ?: mapPlaces
     }
 
     val context = LocalContext.current
+    val tracker = remember(context) { MotionTracker(context) }
+    val homeFloor = beacons.firstOrNull()?.floorId
+    val mapHeading = remember(homeFloor) { homeFloor?.let { MapHeading.heading(context, it) } }
+    val mapMirrored = remember(homeFloor) { homeFloor?.let { MapHeading.mirrored(context, it) } ?: false }
+    DisposableEffect(tracker) { tracker.start(); onDispose { tracker.stop() } }
     val controller = remember(context, beacons) { ForegroundBeaconScanner(context, beacons) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (controller.hasPermissions()) controller.start() else controller.permissionDenied()
@@ -793,7 +3245,8 @@ private fun HomeScreen(onCategory: (PlaceType) -> Unit, onSearch: () -> Unit, on
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(controller, owner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) controller.stop()
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) { controller.stop(); tracker.stop() }
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) tracker.start()
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME && !controller.scanning &&
                 beacons.isNotEmpty() && controller.hasPermissions()) controller.start()
         }
@@ -849,7 +3302,43 @@ private fun HomeScreen(onCategory: (PlaceType) -> Unit, onSearch: () -> Unit, on
     val nearest = heard.minByOrNull { it.distance!! }
     val silent = pins.filter { it.distance == null }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFFF6F8FC)).padding(horizontal = 18.dp)) {
+    // ── road view: the main corridor (map +x) is the road; you are the arrow ──
+    val homePos = if (heard.size >= 2) estimatePosition(heard.map { it.beacon to it.distance!! }) else null
+    val headingNow = if (tracker.lowAccuracy) null else tracker.heading
+    val corridorRel: Double? = if (headingNow != null && mapHeading != null) relDeg(headingNow, mapHeading) else null
+    val reversed = corridorRel != null && kotlin.math.abs(corridorRel) > 90.0
+    // No map direction yet → the road points where you faced when you opened Home (tap the road to re-centre)
+    var roadRef by remember { mutableStateOf<Double?>(null) }
+    LaunchedEffect(tracker.heading != null) { if (roadRef == null) roadRef = tracker.heading }
+    val roadArrow: Float? = corridorRel?.let { (if (reversed) relDeg(headingNow!!, normDeg(mapHeading!! + 180.0)) else it).toFloat() }
+        ?: tracker.heading?.let { hd -> roadRef?.let { relDeg(hd, it).toFloat() } }
+    val roadAll = if (!NavPrefs.roadBeacons) emptyList() else heard.mapIndexed { i, p ->
+        val color = if (p.beacon.id == nearest?.beacon?.id) Blue else Green
+        if (homePos != null) {
+            var along = p.beacon.x - homePos.first
+            var lat = p.beacon.y - homePos.second
+            if (mapMirrored) lat = -lat
+            if (reversed) { along = -along; lat = -lat }
+            RoadSideItem(p.beacon.id, p.beacon.label, "${p.beacon.minor}", along, if (lat >= 0) -1 else 1, color)
+        } else RoadSideItem(p.beacon.id, p.beacon.label, "${p.beacon.minor}", p.distance!!, if (i % 2 == 0) -1 else 1, color)
+    }
+    val roadAhead = roadAll.filter { it.s >= -0.4 }.map { it.copy(s = it.s.coerceAtLeast(1.6)) }
+    val roadBehind = roadAll.filter { it.s < -0.4 }
+    val nearestWhere: String? = nearest?.let { n ->
+        val d = n.distance
+        if (d != null && homePos != null && headingNow != null && mapHeading != null) {
+            val r = relDeg(mapToBearing(n.beacon.x - homePos.first, n.beacon.y - homePos.second, mapHeading, mapMirrored), headingNow)
+            val word = when {
+                kotlin.math.abs(r) < 30.0 -> "straight ahead"
+                kotlin.math.abs(r) > 150.0 -> "behind you"
+                r > 0 -> "on your right"
+                else -> "on your left"
+            }
+            "${corridorDistanceText(d)} · $word"
+        } else null
+    }
+
+    Column(Modifier.fillMaxSize().background(Color(0xFFF6F8FC)).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Hello 👋", color = Muted, fontSize = 14.sp)
@@ -870,6 +3359,7 @@ private fun HomeScreen(onCategory: (PlaceType) -> Unit, onSearch: () -> Unit, on
             Text("Where do you want to go?", color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.height(12.dp))
+        TripBanner(onGate)
         QuickPlaces(onQuick)
         Spacer(Modifier.height(12.dp))
         NearestCard(
@@ -878,11 +3368,12 @@ private fun HomeScreen(onCategory: (PlaceType) -> Unit, onSearch: () -> Unit, on
             scanning = controller.scanning,
             error = controller.error,
             onStart = { startScan() },
-            onOpen = { nearest?.let { onBeacon(it.beacon) } }
+            onOpen = { nearest?.let { onBeacon(it.beacon) } },
+            where = nearestWhere
         )
         Spacer(Modifier.height(12.dp))
 
-        Box(Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(24.dp)).background(Color.White)) {
+        Box(Modifier.fillMaxWidth().height(440.dp).clip(RoundedCornerShape(24.dp)).background(Color(0xFFF4F7FB))) {
             when {
                 loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 loadError != null -> Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -893,10 +3384,29 @@ private fun HomeScreen(onCategory: (PlaceType) -> Unit, onSearch: () -> Unit, on
                 beacons.isEmpty() -> Text("No beacons registered for this location yet.", color = Muted,
                     textAlign = TextAlign.Center, modifier = Modifier.align(Alignment.Center).padding(24.dp))
                 else -> {
-                    CorridorView(pins, arrivedId, selectedId,
-                        onSelect = { selectedId = if (selectedId == it) null else it }, onOpen = onBeacon)
+                    Column(Modifier.fillMaxSize()) {
+                        Box(Modifier.fillMaxWidth().weight(1f)) {
+                            Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { roadRef = tracker.heading } }) {
+                                RoadView(arrowDeg = roadArrow, turnAt = null, turnDir = 0, items = roadAhead,
+                                    walking = tracker.walking, accent = Blue)
+                            }
+                            MarkerToggle(Modifier.align(Alignment.TopEnd).padding(10.dp))
+                        }
+                        Text(
+                            when {
+                                roadBehind.isNotEmpty() -> "Behind you: " + roadBehind.joinToString { it.label }
+                                homePos == null && heard.isNotEmpty() -> "Walk near 2 beacons to see which side they're on"
+                                tracker.heading == null -> "This phone has no compass, so the arrow can't turn"
+                                tracker.lowAccuracy -> "Compass needs calibrating: wave the phone in a figure 8"
+                                mapHeading == null -> "The arrow turns with your compass · tap the road to point it ahead"
+                                else -> "The road is the main corridor · the arrow is you"
+                            },
+                            color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center, maxLines = 2,
+                            modifier = Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
                     if (controller.scanning && heard.isEmpty()) Text(
-                        "Walk around — nearby beacons will appear along your path",
+                        "Walk around: nearby beacons will appear around you",
                         color = Muted, fontSize = 13.sp, textAlign = TextAlign.Center,
                         modifier = Modifier.align(Alignment.TopCenter).padding(16.dp)
                             .background(Color.White.copy(alpha = .92f), RoundedCornerShape(10.dp)).padding(8.dp)
@@ -905,10 +3415,12 @@ private fun HomeScreen(onCategory: (PlaceType) -> Unit, onSearch: () -> Unit, on
             }
         }
 
+        Spacer(Modifier.height(12.dp))
+        NearbyList(pins, arrivedId, onBeacon)
         Text(
             if (controller.scanning && silent.isNotEmpty()) "Out of range: " + silent.joinToString { it.beacon.label } else " ",
-            color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(vertical = 8.dp)
+            color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(vertical = 10.dp)
         )
     }
 }
@@ -928,7 +3440,7 @@ private fun ScanStatusChip(scanning: Boolean, count: Int) {
 
 @Composable
 private fun NearestCard(nearest: CorridorPin?, arrived: Boolean, scanning: Boolean, error: String?,
-                        onStart: () -> Unit, onOpen: () -> Unit) {
+                        onStart: () -> Unit, onOpen: () -> Unit, where: String? = null) {
     val needsStart = !scanning || error != null
     val bg by animateColorAsState(when { needsStart -> Ink; arrived -> Green; else -> Blue }, label = "nearestBg")
     val d = nearest?.distance
@@ -937,8 +3449,8 @@ private fun NearestCard(nearest: CorridorPin?, arrived: Boolean, scanning: Boole
         !scanning -> "Tap to find where you are" to "Uses the Bluetooth beacons around you"
         nearest == null || d == null -> "Looking for beacons…" to "Walk around a little"
         arrived -> "You're at ${nearest.beacon.label}" to "Right next to you"
-        else -> "Near ${nearest.beacon.label}" to ("About ${corridorDistanceText(d)} away" +
-                when (nearest.trend) { -1 -> " · getting closer"; 1 -> " · moving away"; else -> "" })
+        else -> "Near ${nearest.beacon.label}" to (where ?: ("About ${corridorDistanceText(d)} away" +
+                when (nearest.trend) { -1 -> " · getting closer"; 1 -> " · moving away"; else -> "" }))
     }
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(bg)
@@ -1157,7 +3669,7 @@ private fun MainBottomBar(selected: Int = 0, onHome: () -> Unit = {}, onSearch: 
     val items: List<Triple<ImageVector, String, () -> Unit>> = listOf(
         Triple(Icons.Default.Home, "Home", onHome),
         Triple(Icons.Default.Search, "Search", onSearch),
-        Triple(Icons.Default.Bluetooth, "Live scan", onLive),
+        Triple(Icons.Default.Flight, "My trip", onLive),
         Triple(Icons.Outlined.Person, "Profile", onProfile)
     )
     NavigationBar(containerColor = Color.White) {
@@ -1173,65 +3685,206 @@ private fun MainBottomBar(selected: Int = 0, onHome: () -> Unit = {}, onSearch: 
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun ProfileScreen(onBack: () -> Unit, onSignOut: () -> Unit) {
     val email = BackendSession.email.orEmpty()
     val context = LocalContext.current
+    var notice by remember { mutableStateOf<String?>(null) }
+    var confirmForget by remember { mutableStateOf(false) }
+    val divider = Color(0xFFE5EAF2)
     Scaffold(
         containerColor = Color(0xFFF3F7FF),
         topBar = {
-            TopAppBar(title = { Text("Profile", fontWeight = FontWeight.Bold) },
+            TopAppBar(title = { Text("Profile & settings", fontWeight = FontWeight.Bold) },
                 navigationIcon = { IconButton(onBack) { Icon(Icons.Default.ArrowBack, "Back") } })
         }
     ) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Box(Modifier.size(88.dp).background(LightBlue, CircleShape), contentAlignment = Alignment.Center) {
-                Text(email.firstOrNull()?.uppercaseChar()?.toString() ?: "?", color = Blue, fontSize = 36.sp, fontWeight = FontWeight.Bold)
-            }
-            Text(email, color = Ink, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
-
-            Surface(Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), color = Color.White, shadowElevation = 2.dp) {
-                Column(Modifier.padding(vertical = 4.dp)) {
-                    ProfileRow(Icons.Outlined.Email, "Email", email)
-                    HorizontalDivider(color = Color(0xFFE5EAF2))
-                    ProfileRow(Icons.Outlined.Person, "Account type", "Passenger")
+            // Account
+            Row(
+                Modifier.fillMaxWidth().shadow(2.dp, RoundedCornerShape(18.dp)).background(Color.White, RoundedCornerShape(18.dp)).padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(Modifier.size(56.dp).background(LightBlue, CircleShape), contentAlignment = Alignment.Center) {
+                    Text(email.firstOrNull()?.uppercaseChar()?.toString() ?: "?", color = Blue, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(email, color = Ink, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Passenger", color = Muted, fontSize = 13.sp)
                 }
             }
 
-            SectionHeader("Accessibility")
+            // Navigation
+            SectionHeader("Navigation")
             Surface(Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), color = Color.White, shadowElevation = 2.dp) {
                 Column(Modifier.padding(vertical = 4.dp)) {
                     SettingSwitch(Icons.Default.Accessible, "Step-free routes",
                         "Avoid stairs and escalators; use elevators and ramps", AccessibilityPrefs.stepFree) {
                         AccessibilityPrefs.update(context, stepFree = it)
                     }
-                    HorizontalDivider(color = Color(0xFFE5EAF2))
+                    HorizontalDivider(color = divider)
                     SettingSwitch(Icons.Default.Vibration, "Vibrate at turns",
                         "A short buzz before each turn and on arrival", AccessibilityPrefs.vibrate) {
                         AccessibilityPrefs.update(context, vibrate = it)
                     }
-                    HorizontalDivider(color = Color(0xFFE5EAF2))
+                    HorizontalDivider(color = divider)
                     SettingSwitch(Icons.Default.RecordVoiceOver, "Read directions aloud",
-                        "Spoken instructions such as “Turn left in 5 metres”", AccessibilityPrefs.speak) {
+                        if (UnitPrefs.feet) "Spoken instructions such as “Turn left in 15 feet”" else "Spoken instructions such as “Turn left in 5 metres”",
+                        AccessibilityPrefs.speak) {
                         AccessibilityPrefs.update(context, speak = it)
+                    }
+                    HorizontalDivider(color = divider)
+                    SettingSwitch(Icons.Default.LightMode, "Keep screen on while navigating",
+                        "The screen won't turn off during directions", NavPrefs.keepScreenOn) {
+                        NavPrefs.update(context, keepScreenOn = it)
+                    }
+                    HorizontalDivider(color = divider)
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.DirectionsWalk, null, tint = Blue)
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("Walking speed", color = Ink, fontWeight = FontWeight.Medium)
+                                Text("Used for the time estimates", color = Muted, fontSize = 12.sp)
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("Relaxed" to 0.9, "Normal" to 1.2, "Fast" to 1.5).forEach { (label, speed) ->
+                                FilterChip(selected = kotlin.math.abs(NavPrefs.walkSpeed - speed) < 0.01,
+                                    onClick = { NavPrefs.update(context, walkSpeed = speed) }, label = { Text(label) })
+                            }
+                        }
+                    }
+                }
+            }
+            VoiceTestButton()
+
+            // Display
+            SectionHeader("Display")
+            Surface(Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), color = Color.White, shadowElevation = 2.dp) {
+                Column(Modifier.padding(vertical = 4.dp)) {
+                    SettingSwitch(Icons.Default.Straighten, "Use feet",
+                        if (UnitPrefs.feet) "Distances in feet" else "Distances in metres", UnitPrefs.feet) {
+                        UnitPrefs.update(context, it)
+                    }
+                    HorizontalDivider(color = divider)
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Navigation, null, tint = Blue)
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("Your position on the road", color = Ink, fontWeight = FontWeight.Medium)
+                                Text("The arrow turns with your compass", color = Muted, fontSize = 12.sp)
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("both" to "Dot + arrow", "arrow" to "Arrow", "dot" to "Blue dot").forEach { (key, label) ->
+                                FilterChip(selected = NavPrefs.marker == key, onClick = { NavPrefs.setMarker(context, key) }, label = { Text(label) })
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = divider)
+                    SettingSwitch(Icons.Default.Bluetooth, "Show beacons along the road",
+                        "Beacons appear on the left and right as you walk", NavPrefs.roadBeacons) {
+                        NavPrefs.update(context, roadBeacons = it)
                     }
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            // Data & privacy
+            SectionHeader("Data & privacy")
+            Surface(Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), color = Color.White, shadowElevation = 2.dp) {
+                Column(Modifier.padding(vertical = 4.dp)) {
+                    SettingAction(Icons.Default.Explore, "Reset compass direction", "Set it again from the navigation screen") {
+                        MapHeading.clearAll(context); notice = "Compass direction reset."
+                    }
+                    HorizontalDivider(color = divider)
+                    SettingAction(Icons.Default.History, "Clear recent places", "${TripStore.recent.size} saved") {
+                        TripStore.clearRecent(context); notice = "Recent places cleared."
+                    }
+                    HorizontalDivider(color = divider)
+                    SettingAction(Icons.Outlined.Lock, "Forget saved password", "Used by “Remember me”") { confirmForget = true }
+                }
+            }
+            notice?.let { Text(it, color = Green, fontSize = 13.sp) }
+
+            // Motion sensors on this phone
+            SectionHeader("Motion sensors")
+            val sensorTracker = remember(context) { MotionTracker(context) }
+            DisposableEffect(sensorTracker) { sensorTracker.start(); onDispose { sensorTracker.stop() } }
+            Surface(Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), color = Color.White, shadowElevation = 2.dp) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Everything your phone has is used together.", color = Muted, fontSize = 12.sp)
+                    sensorTracker.sensors.forEach { (name, ok) ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(if (ok) Icons.Default.CheckCircle else Icons.Default.Cancel, null,
+                                tint = if (ok) Green else Color(0xFFB8C2D3), modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Text(name, color = if (ok) Ink else Muted, fontSize = 14.sp)
+                        }
+                    }
+                    HorizontalDivider(color = divider)
+                    Text("Direction: ${sensorTracker.headingSource}" +
+                            (sensorTracker.heading?.let { " · now ${it.toInt()}°" } ?: ""), color = Ink, fontSize = 13.sp)
+                    Text("Steps: ${sensorTracker.stepSource} · ${sensorTracker.steps} counted here" +
+                            (if (sensorTracker.walking) " · walking" else ""), color = Ink, fontSize = 13.sp)
+                    sensorTracker.altitudeChange?.let {
+                        Text("Height change: ${"%.1f".format(it)} m", color = Ink, fontSize = 13.sp)
+                    }
+                }
+            }
+
+            // About
+            SectionHeader("About")
+            Surface(Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), color = Color.White, shadowElevation = 2.dp) {
+                Column(Modifier.padding(vertical = 4.dp)) {
+                    ProfileRow(Icons.Outlined.Storage, "Server", BACKEND_URL)
+                    HorizontalDivider(color = divider)
+                    ProfileRow(Icons.Outlined.Info, "Version", "1.0 demo")
+                }
+            }
+
+            Spacer(Modifier.height(4.dp))
             Button(
                 onClick = onSignOut,
                 modifier = Modifier.fillMaxWidth().height(52.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE5484D))
             ) { Text("Sign out", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
-            Text("Version 1.0 demo", color = Muted, fontSize = 12.sp)
         }
+    }
+
+    if (confirmForget) {
+        AlertDialog(
+            onDismissRequest = { confirmForget = false },
+            title = { Text("Forget saved password?") },
+            text = { Text("You'll need to type your password next time you sign in.") },
+            confirmButton = { Button(onClick = { SavedLogin.clear(context); confirmForget = false; notice = "Saved password removed." }) { Text("Forget") } },
+            dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } }
+        )
+    }
+}
+
+@Composable
+private fun SettingAction(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, tint = Blue)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Ink, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = Muted, fontSize = 12.sp)
+        }
+        Icon(Icons.Default.ChevronRight, null, tint = Muted)
     }
 }
 @Composable
@@ -1399,6 +4052,7 @@ private object ServerConfig {
     }
     fun save(context: android.content.Context, newUrl: String) {
         url = newUrl
+        AppCache.clear()
         context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).edit().putString(KEY, newUrl).apply()
     }
 }
@@ -2212,6 +4866,682 @@ private suspend fun technicianRequest(path: String, token: String, body: JSONObj
         json
     } finally { connection.disconnect() }
 }
+// ───────────── Technician: set up an ESP32 beacon over Bluetooth ─────────────
+// Talks to the firmware's provisioning service (ble_provisioning.cpp). The beacon is in
+// setup mode when it has no saved config, or when BOOT is pressed within 3 s of power-on.
+
+private object ProvisioningUuids {
+    private fun u(n: Int) = java.util.UUID.fromString("6e40000$n-b5a3-f393-e0a9-e50e24dcca9e")
+    val SERVICE = u(1)
+    val MALL = u(2)       // location UUID, text
+    val FLOOR = u(3)      // major, 2 bytes big-endian
+    val MINOR = u(4)      // minor, 2 bytes big-endian
+    val LABEL = u(5)      // name, text
+    val TX = u(6)         // signal at 1 m, 1 signed byte
+    val COMMAND = u(7)    // "SAVE_REBOOT" / "FACTORY_RESET"
+    val STATUS = u(8)     // "FW:x BATT:nn%", "OK:SAVED", "ERR:..." (read + notify)
+    val SERIAL = u(9)     // device serial, text
+    val CCCD: java.util.UUID = java.util.UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+}
+
+private fun setupPermissions(): Array<String> = if (Build.VERSION.SDK_INT >= 31) arrayOf(
+    android.Manifest.permission.BLUETOOTH_SCAN, android.Manifest.permission.BLUETOOTH_CONNECT,
+    android.Manifest.permission.ACCESS_FINE_LOCATION
+) else arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION)
+
+private data class SetupDevice(val address: String, val name: String, val rssi: Int, val seenAt: Long)
+
+private data class BeaconCurrentConfig(
+    val serial: String, val uuid: String, val floorMajor: Int, val minor: Int,
+    val label: String, val txPower: Int, val status: String
+)
+
+// Finds ESP32s that are in setup mode ("NavBeacon-Setup")
+@android.annotation.SuppressLint("MissingPermission")
+private class SetupScanner(context: android.content.Context) {
+    private val ctx = context.applicationContext
+    var devices by mutableStateOf<List<SetupDevice>>(emptyList())
+        private set
+    var scanning by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+    private val found = linkedMapOf<String, SetupDevice>()
+    private var scanner: android.bluetooth.le.BluetoothLeScanner? = null
+
+    private val callback = object : android.bluetooth.le.ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: android.bluetooth.le.ScanResult) {
+            val record = result.scanRecord
+            val isSetup = record?.serviceUuids?.any { it.uuid == ProvisioningUuids.SERVICE } == true ||
+                    record?.deviceName == "NavBeacon-Setup"
+            if (!isSetup) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            found[result.device.address] = SetupDevice(result.device.address,
+                record?.deviceName ?: "NavBeacon-Setup", result.rssi, now)
+            devices = found.values.filter { now - it.seenAt < 10_000 }.sortedByDescending { it.rssi }
+        }
+        override fun onScanFailed(errorCode: Int) {
+            error = "Bluetooth scan failed (code $errorCode). Turn Bluetooth off and on, then retry."
+            scanning = false
+        }
+    }
+
+    fun start() {
+        if (scanning) return
+        val manager = ctx.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
+        val adapter = manager?.adapter
+        if (adapter == null || !adapter.isEnabled) { error = "Turn on Bluetooth."; return }
+        val s = adapter.bluetoothLeScanner ?: run { error = "Bluetooth LE is not available."; return }
+        error = null; found.clear(); devices = emptyList()
+        val settings = android.bluetooth.le.ScanSettings.Builder()
+            .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        try { s.startScan(null, settings, callback); scanner = s; scanning = true }
+        catch (_: SecurityException) { error = "Allow Nearby devices and Location for this app." }
+    }
+
+    fun stop() {
+        if (!scanning) return
+        try { scanner?.stopScan(callback) } catch (_: Exception) { }
+        scanning = false
+    }
+}
+
+// One Bluetooth connection to one beacon. GATT operations run strictly one at a time.
+@android.annotation.SuppressLint("MissingPermission")
+private class BeaconSetupClient(context: android.content.Context) {
+    private val ctx = context.applicationContext
+    private var gatt: android.bluetooth.BluetoothGatt? = null
+    private var service: android.bluetooth.BluetoothGattService? = null
+    private var connectStep: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+    private var pending: kotlinx.coroutines.CompletableDeferred<Any?>? = null
+    private var disconnected = kotlinx.coroutines.CompletableDeferred<Unit>()
+    private val notifications = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+
+    private fun finish(status: Int, value: Any?) {
+        val p = pending ?: return
+        if (status == android.bluetooth.BluetoothGatt.GATT_SUCCESS) p.complete(value)
+        else p.completeExceptionally(IOException("Bluetooth operation failed (code $status)."))
+    }
+
+    private val callback = object : android.bluetooth.BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: android.bluetooth.BluetoothGatt, status: Int, newState: Int) {
+            if (newState == android.bluetooth.BluetoothProfile.STATE_CONNECTED && status == android.bluetooth.BluetoothGatt.GATT_SUCCESS) {
+                connectStep?.complete(Unit)
+            } else if (newState == android.bluetooth.BluetoothProfile.STATE_DISCONNECTED) {
+                connectStep?.completeExceptionally(IOException("Couldn't connect (code $status). Is it still in setup mode?"))
+                pending?.completeExceptionally(IOException("The beacon disconnected."))
+                disconnected.complete(Unit)
+                g.close()
+                if (gatt == g) { gatt = null; service = null }
+            }
+        }
+        override fun onServicesDiscovered(g: android.bluetooth.BluetoothGatt, status: Int) = finish(status, Unit)
+        override fun onMtuChanged(g: android.bluetooth.BluetoothGatt, mtu: Int, status: Int) = finish(status, mtu)
+        @Deprecated("Android 12 and older")
+        override fun onCharacteristicRead(g: android.bluetooth.BluetoothGatt, c: android.bluetooth.BluetoothGattCharacteristic, status: Int) {
+            @Suppress("DEPRECATION") finish(status, c.value)
+        }
+        override fun onCharacteristicRead(g: android.bluetooth.BluetoothGatt, c: android.bluetooth.BluetoothGattCharacteristic, value: ByteArray, status: Int) =
+            finish(status, value)
+        override fun onCharacteristicWrite(g: android.bluetooth.BluetoothGatt, c: android.bluetooth.BluetoothGattCharacteristic, status: Int) =
+            finish(status, Unit)
+        override fun onDescriptorWrite(g: android.bluetooth.BluetoothGatt, d: android.bluetooth.BluetoothGattDescriptor, status: Int) =
+            finish(status, Unit)
+        @Deprecated("Android 12 and older")
+        override fun onCharacteristicChanged(g: android.bluetooth.BluetoothGatt, c: android.bluetooth.BluetoothGattCharacteristic) {
+            @Suppress("DEPRECATION") notifications.trySend(String(c.value ?: ByteArray(0)))
+        }
+        override fun onCharacteristicChanged(g: android.bluetooth.BluetoothGatt, c: android.bluetooth.BluetoothGattCharacteristic, value: ByteArray) {
+            notifications.trySend(String(value))
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun <T> op(timeoutMs: Long = 5_000, start: (android.bluetooth.BluetoothGatt) -> Boolean): T {
+        val g = gatt ?: throw IOException("Not connected to the beacon.")
+        val d = kotlinx.coroutines.CompletableDeferred<Any?>()
+        pending = d
+        try {
+            if (!start(g)) throw IOException("Bluetooth is busy. Try again.")
+            return kotlinx.coroutines.withTimeout(timeoutMs) { d.await() } as T
+        } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+            throw IOException("The beacon didn't answer in time.")
+        } finally {
+            pending = null
+        }
+    }
+
+    suspend fun connect(address: String) {
+        close()
+        val manager = ctx.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager
+        val device = manager.adapter.getRemoteDevice(address)
+        val step = kotlinx.coroutines.CompletableDeferred<Unit>()
+        connectStep = step
+        disconnected = kotlinx.coroutines.CompletableDeferred()
+        gatt = device.connectGatt(ctx, false, callback, android.bluetooth.BluetoothDevice.TRANSPORT_LE)
+        try {
+            kotlinx.coroutines.withTimeout(12_000) { step.await() }
+        } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+            close(); throw IOException("Couldn't connect. Is the beacon still in setup mode?")
+        } finally { connectStep = null }
+        runCatching { op<Int>(4_000) { it.requestMtu(185) } }          // lets the 36-character UUID go in one write
+        op<Unit>(8_000) { it.discoverServices() }
+        service = gatt?.getService(ProvisioningUuids.SERVICE)
+            ?: run { close(); throw IOException("This device isn't a NavBeacon in setup mode.") }
+    }
+
+    private fun ch(uuid: java.util.UUID) = service?.getCharacteristic(uuid)
+        ?: throw IOException("The beacon is missing a setting. Update its firmware.")
+
+    private suspend fun read(uuid: java.util.UUID): ByteArray {
+        val c = ch(uuid)
+        return op<ByteArray?>(5_000) { it.readCharacteristic(c) } ?: ByteArray(0)
+    }
+
+    private suspend fun write(uuid: java.util.UUID, value: ByteArray) {
+        val c = ch(uuid)
+        op<Unit>(5_000) { g ->
+            if (Build.VERSION.SDK_INT >= 33) {
+                g.writeCharacteristic(c, value, android.bluetooth.BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
+                        android.bluetooth.BluetoothStatusCodes.SUCCESS
+            } else {
+                c.writeType = android.bluetooth.BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                @Suppress("DEPRECATION") c.value = value
+                @Suppress("DEPRECATION") g.writeCharacteristic(c)
+            }
+        }
+    }
+
+    private suspend fun enableStatusNotifications() {
+        val c = ch(ProvisioningUuids.STATUS)
+        val g = gatt ?: return
+        g.setCharacteristicNotification(c, true)
+        val d = c.getDescriptor(ProvisioningUuids.CCCD) ?: return
+        val on = android.bluetooth.BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        op<Unit>(5_000) { gg ->
+            if (Build.VERSION.SDK_INT >= 33) gg.writeDescriptor(d, on) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+            else { @Suppress("DEPRECATION") d.value = on; @Suppress("DEPRECATION") gg.writeDescriptor(d) }
+        }
+    }
+
+    private fun text(b: ByteArray) = String(b, Charsets.UTF_8).trim('\u0000', ' ', '\n', '\r')
+    private fun u16(b: ByteArray) = if (b.size >= 2) ((b[0].toInt() and 255) shl 8) or (b[1].toInt() and 255) else 0
+
+    suspend fun readConfig(): BeaconCurrentConfig = BeaconCurrentConfig(
+        serial = text(read(ProvisioningUuids.SERIAL)),
+        uuid = text(read(ProvisioningUuids.MALL)),
+        floorMajor = u16(read(ProvisioningUuids.FLOOR)),
+        minor = u16(read(ProvisioningUuids.MINOR)),
+        label = text(read(ProvisioningUuids.LABEL)),
+        txPower = read(ProvisioningUuids.TX).let { if (it.isNotEmpty()) it[0].toInt() else -59 },
+        status = text(read(ProvisioningUuids.STATUS))
+    )
+
+    // Sends all settings, then SAVE_REBOOT. Returns the beacon's answer ("OK:SAVED", "ERR:...").
+    suspend fun install(uuid: String, major: Int, minor: Int, label: String, txPower: Int): String {
+        runCatching { enableStatusNotifications() }
+        write(ProvisioningUuids.MALL, uuid.lowercase(java.util.Locale.ROOT).toByteArray(Charsets.UTF_8))
+        write(ProvisioningUuids.FLOOR, byteArrayOf((major shr 8).toByte(), major.toByte()))
+        write(ProvisioningUuids.MINOR, byteArrayOf((minor shr 8).toByte(), minor.toByte()))
+        write(ProvisioningUuids.LABEL, label.take(32).toByteArray(Charsets.UTF_8))
+        write(ProvisioningUuids.TX, byteArrayOf(txPower.toByte()))
+        while (notifications.tryReceive().isSuccess) { }   // forget older messages
+        write(ProvisioningUuids.COMMAND, "SAVE_REBOOT".toByteArray(Charsets.UTF_8))
+        val reply = kotlinx.coroutines.withTimeoutOrNull(4_000) {
+            var msg = ""
+            while (!msg.startsWith("OK") && !msg.startsWith("ERR")) msg = notifications.receive()
+            msg
+        }
+        return reply ?: if (disconnected.isCompleted) "OK:REBOOTED" else "OK:SENT"
+    }
+
+    suspend fun factoryReset() {
+        write(ProvisioningUuids.COMMAND, "FACTORY_RESET".toByteArray(Charsets.UTF_8))
+    }
+
+    fun close() {
+        val g = gatt ?: return
+        gatt = null; service = null
+        try { g.disconnect() } catch (_: Exception) { }
+        try { g.close() } catch (_: Exception) { }
+    }
+}
+
+private enum class SetupStep { Find, Connecting, Configure, Installing, Verify, Failed }
+
+private fun signalWord(rssi: Int) = when {
+    rssi > -55 -> "Very close"
+    rssi > -70 -> "Close"
+    else -> "Far"
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BluetoothSetupWizard(
+    locationUuid: String?, floors: List<JSONObject>, devices: List<TechBeacon>, preset: TechBeacon?,
+    onSaveDb: (TechBeacon, (Boolean) -> Unit) -> Unit, onManual: () -> Unit, onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val scanner = remember { SetupScanner(context) }
+    val client = remember { BeaconSetupClient(context) }
+    var step by remember { mutableStateOf(SetupStep.Find) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var current by remember { mutableStateOf<BeaconCurrentConfig?>(null) }
+    var existing by remember { mutableStateOf<TechBeacon?>(null) }
+    var label by remember { mutableStateOf("") }
+    var floorId by remember { mutableStateOf<Long?>(null) }
+    var minor by remember { mutableStateOf("") }
+    var x by remember { mutableStateOf("") }
+    var y by remember { mutableStateOf("") }
+    var txPower by remember { mutableStateOf("-59") }
+    var status by remember { mutableStateOf("ACTIVE") }
+    var progress by remember { mutableStateOf(listOf<String>()) }
+    var installed by remember { mutableStateOf<TechBeacon?>(null) }
+    var installedMajor by remember { mutableStateOf(0) }
+    var confirmReset by remember { mutableStateOf(false) }
+
+    val permissions = remember { setupPermissions() }
+    fun hasPerms() = permissions.all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (hasPerms()) scanner.start() else message = "Allow Nearby devices and Location to find beacons."
+    }
+    LaunchedEffect(step) {
+        if (step == SetupStep.Find) {
+            message = null
+            if (hasPerms()) scanner.start() else permLauncher.launch(permissions)
+        } else scanner.stop()
+    }
+    DisposableEffect(Unit) { onDispose { scanner.stop(); client.close() } }
+
+    fun nextFree(f: Long?): Int = (devices.filter { it.floorId == f }.maxOfOrNull { it.minor } ?: 0) + 1
+
+    fun connect(dev: SetupDevice) {
+        step = SetupStep.Connecting; message = null
+        scope.launch {
+            try {
+                client.connect(dev.address)
+                val cfg = client.readConfig()
+                current = cfg
+                val match = devices.firstOrNull { it.serial.equals(cfg.serial, ignoreCase = true) } ?: preset
+                existing = match
+                label = match?.label ?: cfg.label
+                val f = match?.floorId
+                    ?: floors.firstOrNull { it.getInt("major") == cfg.floorMajor }?.getLong("id")
+                    ?: floors.firstOrNull()?.getLong("id")
+                floorId = f
+                minor = (match?.minor ?: nextFree(f)).toString()
+                x = match?.x?.let { lengthField(it) } ?: ""
+                y = match?.y?.let { lengthField(it) } ?: ""
+                txPower = (match?.txPower ?: cfg.txPower.takeIf { it in -100..-20 } ?: -59).toString()
+                status = match?.status ?: "ACTIVE"
+                step = SetupStep.Configure
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                client.close()
+                message = e.message ?: "Couldn't read the beacon."
+                step = SetupStep.Failed
+            }
+        }
+    }
+
+    fun install() {
+        val cfg = current
+        val f = floorId
+        val m = minor.toIntOrNull()
+        val xx = x.trim().toDoubleOrNull()?.let { fromDisplayLength(it) }
+        val yy = y.trim().toDoubleOrNull()?.let { fromDisplayLength(it) }
+        val p = txPower.trim().toIntOrNull()
+        val major = floors.firstOrNull { it.getLong("id") == f }?.getInt("major")
+        message = when {
+            locationUuid == null -> "No location loaded. Go to Beacons and refresh."
+            cfg == null -> "Not connected to a beacon."
+            label.trim().isEmpty() -> "Give the beacon a name."
+            f == null || major == null -> "Choose a floor."
+            m == null || m !in 0..65535 -> "Beacon number must be between 0 and 65535."
+            devices.any { it.floorId == f && it.minor == m && it.id != existing?.id } -> "Beacon number $m is already used on this floor."
+            xx == null || !xx.isFinite() || yy == null || !yy.isFinite() -> "Enter the X and Y position in ${if (UnitPrefs.feet) "feet" else "metres"}."
+            p == null || p !in -100..-20 -> "Signal at 1 m must be between -100 and -20 dBm."
+            else -> null
+        }
+        if (message != null) return
+        val beacon = TechBeacon(existing?.id ?: 0, cfg!!.serial, label.trim(), f!!, existing?.nodeId, m!!, xx!!, yy!!, p!!, status)
+        val uuid = locationUuid!!
+        val maj = major!!
+        step = SetupStep.Installing
+        progress = listOf("Saving to the database…")
+        scope.launch {
+            try {
+                val saved = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                onSaveDb(beacon) { ok -> saved.complete(ok) }
+                if (!saved.await()) throw IOException("The database didn't accept it (see the message at the bottom).")
+                progress = listOf("✓ Saved to the database", "Sending the settings to the beacon…")
+                val reply = client.install(uuid, maj, beacon.minor, beacon.label, beacon.txPower)
+                if (reply.startsWith("ERR")) throw IOException("The beacon rejected the settings ($reply).")
+                progress = listOf("✓ Saved to the database", "✓ Settings sent", "The beacon is restarting…")
+                client.close()
+                installed = beacon
+                installedMajor = maj
+                step = SetupStep.Verify
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                client.close()
+                message = e.message ?: "Setup failed."
+                step = SetupStep.Failed
+            }
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Set up a beacon", fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, color = Ink)
+        Text("Over Bluetooth: no laptop or cable needed.", color = Muted)
+
+        // Step indicator
+        val stepIndex = when (step) {
+            SetupStep.Find, SetupStep.Connecting, SetupStep.Failed -> 0
+            SetupStep.Configure -> 1
+            SetupStep.Installing -> 2
+            SetupStep.Verify -> 3
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("Find", "Settings", "Install", "Check").forEachIndexed { i, s ->
+                val on = i <= stepIndex
+                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
+                        .background(if (on) TechAccent else Color(0xFFE3E8F0)))
+                    Text(s, fontSize = 11.sp, color = if (on) TechAccent else Muted, maxLines = 1)
+                }
+            }
+        }
+
+        when (step) {
+            SetupStep.Find -> {
+                if (preset != null) InfoChip("Reconfiguring ${preset.label}", TechAccent)
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(TechAccent.copy(alpha = .10f)).padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("1. Power on the ESP32.", color = Ink)
+                    Text("2. A new board starts in setup mode by itself. A board that's already configured: press BOOT within 3 seconds after power-on (the LED flickers fast).", color = Ink)
+                    Text("3. Pick it below. The closest one is at the top.", color = Ink)
+                }
+                scanner.error?.let { err ->
+                    Text(err, color = Danger)
+                    OutlinedButton(onClick = { scanner.stop(); scanner.start() }) { Text("Retry") }
+                }
+                message?.let { Text(it, color = Danger) }
+                if (scanner.devices.isEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = TechAccent)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Looking for beacons in setup mode…", color = Muted)
+                    }
+                } else {
+                    scanner.devices.forEachIndexed { i, dev ->
+                        Row(
+                            Modifier.fillMaxWidth().shadow(1.dp, RoundedCornerShape(16.dp))
+                                .background(Color.White, RoundedCornerShape(16.dp)).clickable { connect(dev) }.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(Modifier.size(42.dp).background(TechAccent.copy(alpha = .12f), CircleShape), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.Bluetooth, null, tint = TechAccent)
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(dev.name, fontWeight = FontWeight.SemiBold, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${signalWord(dev.rssi)} · ${dev.rssi} dBm · ${dev.address}", color = Muted, fontSize = 12.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (i == 0) InfoChip("Closest", Green)
+                        }
+                    }
+                }
+                TextButton(onClick = onManual) { Text("Enter the details manually instead") }
+            }
+
+            SetupStep.Connecting -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 24.dp)) {
+                CircularProgressIndicator(Modifier.size(28.dp), color = TechAccent)
+                Spacer(Modifier.width(14.dp))
+                Text("Connecting and reading its settings…", color = Ink)
+            }
+
+            SetupStep.Configure -> {
+                val cfg = current
+                if (cfg != null) {
+                    val fw = Regex("FW:([^ ]+)").find(cfg.status)?.groupValues?.get(1)
+                    val batt = Regex("BATT:(\\d+)%").find(cfg.status)?.groupValues?.get(1)
+                    Column(
+                        Modifier.fillMaxWidth().shadow(1.dp, RoundedCornerShape(16.dp))
+                            .background(Color.White, RoundedCornerShape(16.dp)).padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("Board ${cfg.serial}", fontWeight = FontWeight.Bold, color = Ink)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            fw?.let { InfoChip("Firmware $it", Ink) }
+                            batt?.let { InfoChip("🔋 $it%", if ((it.toIntOrNull() ?: 100) < 20) Danger else Ink) }
+                        }
+                        val onBoard = when {
+                            cfg.uuid.isBlank() -> "Not configured yet"
+                            !cfg.uuid.equals(locationUuid, ignoreCase = true) -> "Configured for another building"
+                            else -> "Currently: floor ${cfg.floorMajor} · beacon ${cfg.minor}" + if (cfg.label.isNotBlank()) " · ${cfg.label}" else ""
+                        }
+                        Text(onBoard, color = Muted, fontSize = 13.sp)
+                    }
+                    val ex = existing
+                    when {
+                        ex == null -> InfoChip("New beacon: it will be added to the database", Blue)
+                        !ex.serial.equals(cfg.serial, ignoreCase = true) ->
+                            InfoChip("Replaces the board of ${ex.label} (${ex.serial} → ${cfg.serial})", Color(0xFFB36528))
+                        else -> InfoChip("Registered as ${ex.label}: saving updates it", Green)
+                    }
+                }
+
+                SectionHeader("Identity")
+                TechField("Name", label, { if (it.length <= 32) label = it }, "e.g. Gate C7")
+                SectionHeader("Placement")
+                AdminChoice("Floor", floorId?.toString(), floors.map { it.getLong("id").toString() to it.optString("name") }, true) {
+                    floorId = it.toLong()
+                    if (existing == null) minor = nextFree(floorId).toString()
+                }
+                TechField("Beacon number (Minor)", minor, { minor = it.filter(Char::isDigit).take(5) }, "", KeyboardType.Number)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TechField("X (${lengthUnit()})", x, { x = it }, "0.0", KeyboardType.Decimal, Modifier.weight(1f))
+                    TechField("Y (${lengthUnit()})", y, { y = it }, "0.0", KeyboardType.Decimal, Modifier.weight(1f))
+                }
+                SectionHeader("Calibration")
+                TechField("Signal at 1 m (dBm)", txPower, { txPower = it }, "-59")
+                Text("You can measure this precisely in the last step.", color = Muted, fontSize = 12.sp)
+                SectionHeader("Status")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    techStatuses.forEach { s -> FilterChip(selected = status == s, onClick = { status = s }, label = { Text(statusLabel(s)) }) }
+                }
+                message?.let { Text(it, color = Danger) }
+                Button(onClick = { install() }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(14.dp)) {
+                    Icon(Icons.Default.Bluetooth, null); Spacer(Modifier.width(8.dp))
+                    Text("Install on beacon", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Row {
+                    TextButton(onClick = { client.close(); step = SetupStep.Find }) { Text("Cancel") }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { confirmReset = true }) { Text("Factory reset", color = Danger) }
+                }
+            }
+
+            SetupStep.Installing -> {
+                progress.forEach { Text(it, color = Ink, fontSize = 16.sp) }
+                CircularProgressIndicator(Modifier.size(28.dp), color = TechAccent)
+                Text("Keep the phone near the beacon.", color = Muted)
+            }
+
+            SetupStep.Verify -> {
+                val b = installed
+                val uuid = locationUuid
+                if (b != null && uuid != null) {
+                    SetupVerify(
+                        beacon = b,
+                        identity = RegisteredBeacon(b.id, uuid, installedMajor, b.minor, b.floorId, b.label, b.x, b.y, b.txPower),
+                        devices = devices,
+                        onSaveDb = onSaveDb,
+                        onAnother = { installed = null; existing = null; current = null; step = SetupStep.Find },
+                        onFinish = onClose
+                    )
+                }
+            }
+
+            SetupStep.Failed -> {
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Danger.copy(alpha = .10f)).padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("Something went wrong", fontWeight = FontWeight.Bold, color = Danger)
+                    Text(message ?: "Unknown error.", color = Ink)
+                    Text("Tip: power the ESP32 off and on, press BOOT within 3 seconds, and keep the phone close.", color = Muted, fontSize = 13.sp)
+                }
+                Button(onClick = { step = SetupStep.Find }, modifier = Modifier.fillMaxWidth().height(50.dp),
+                    shape = RoundedCornerShape(14.dp)) { Text("Try again") }
+            }
+        }
+    }
+
+    if (confirmReset) {
+        AlertDialog(
+            onDismissRequest = { confirmReset = false },
+            title = { Text("Factory reset this beacon?") },
+            text = { Text("It forgets its settings and restarts in setup mode. The database entry is kept.") },
+            confirmButton = {
+                Button(onClick = {
+                    confirmReset = false
+                    scope.launch {
+                        try { client.factoryReset(); message = "Beacon reset. It restarts in setup mode." }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { message = "Reset sent. The beacon is restarting." }
+                        client.close()
+                        step = SetupStep.Find
+                    }
+                }, colors = ButtonDefaults.buttonColors(containerColor = Danger)) { Text("Reset") }
+            },
+            dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("Cancel") } }
+        )
+    }
+}
+
+// Last step: wait for the beacon to come back in normal mode, then optionally measure its 1 m signal.
+@Composable
+private fun SetupVerify(
+    beacon: TechBeacon, identity: RegisteredBeacon, devices: List<TechBeacon>,
+    onSaveDb: (TechBeacon, (Boolean) -> Unit) -> Unit, onAnother: () -> Unit, onFinish: () -> Unit
+) {
+    val context = LocalContext.current
+    val controller = remember { ForegroundBeaconScanner(context, listOf(identity)) }
+    var reading by remember { mutableStateOf<LiveSignalReading?>(null) }
+    var tele by remember { mutableStateOf<BeaconTelemetry?>(null) }
+    var waited by remember { mutableStateOf(0) }     // half-seconds without hearing it
+    var everHeard by remember { mutableStateOf(false) }
+    var calibrating by remember { mutableStateOf(false) }
+    var calibration by remember { mutableStateOf<Int?>(null) }
+    var calMessage by remember { mutableStateOf<String?>(null) }
+    var calSaved by remember { mutableStateOf(false) }
+
+    DisposableEffect(controller) {
+        if (controller.hasPermissions()) controller.start()
+        onDispose { controller.stop() }
+    }
+    LaunchedEffect(controller) {
+        while (true) {
+            controller.checkWhileScanning()
+            val now = android.os.SystemClock.elapsedRealtime()
+            val r = controller.snapshot()[liveIdentity(identity)]?.takeIf { isLiveReadingFresh(now, it.seenAt) }
+            reading = r
+            tele = controller.telemetrySnapshot()[liveIdentity(identity)]
+            if (r != null) everHeard = true else if (!everHeard) waited++
+            delay(500)
+        }
+    }
+    LaunchedEffect(calibrating) {
+        if (!calibrating) return@LaunchedEffect
+        calMessage = null
+        val samples = mutableListOf<Double>()
+        repeat(20) { reading?.let { samples += it.filtered }; delay(500) }
+        calibrating = false
+        if (samples.size >= 8) calibration = kotlin.math.round(samples.average()).toInt().coerceIn(-100, -20)
+        else calMessage = "Too few readings. Stay 1 m away with nothing in between, and try again."
+    }
+
+    val r = reading
+    when {
+        r != null -> Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Green).padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text("✅ ${beacon.label} is online", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+            val extra = buildList {
+                add("${r.filtered.toInt()} dBm")
+                tele?.let { t ->
+                    add("🔋 ${t.batteryPct}%")
+                    t.tempC?.let { add(String.format(java.util.Locale.US, "🌡 %.1f°C", it)) }
+                }
+            }
+            Text(extra.joinToString(" · "), color = Color.White)
+        }
+        waited < 40 -> Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Ink).padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CircularProgressIndicator(Modifier.size(24.dp), color = Color.White, strokeWidth = 3.dp)
+            Spacer(Modifier.width(14.dp))
+            Text("Waiting for ${beacon.label} to restart…", color = Color.White)
+        }
+        else -> Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Danger.copy(alpha = .10f)).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(if (everHeard) "Signal lost" else "Not heard yet", fontWeight = FontWeight.Bold, color = Danger)
+            Text("It may still be restarting, or Bluetooth / Location is off on this phone. It's saved, so you can also check it later in the Beacons tab.",
+                color = Ink, fontSize = 13.sp)
+            OutlinedButton(onClick = { waited = 0 }) { Text("Keep waiting") }
+        }
+    }
+
+    if (r != null || calibration != null) {
+        Column(
+            Modifier.fillMaxWidth().shadow(1.dp, RoundedCornerShape(16.dp))
+                .background(Color.White, RoundedCornerShape(16.dp)).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("Calibrate distance (optional)", fontWeight = FontWeight.Bold, color = Ink)
+            Text("Stand exactly 1 m from the beacon, hold the phone still at chest height, then tap Measure. It takes 10 seconds.",
+                color = Muted, fontSize = 13.sp)
+            val cal = calibration
+            when {
+                calibrating -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = TechAccent)
+                    Spacer(Modifier.width(10.dp)); Text("Measuring… hold still", color = Ink)
+                }
+                cal != null -> {
+                    Text("Measured: $cal dBm at 1 m (was ${beacon.txPower} dBm)", color = Ink, fontWeight = FontWeight.SemiBold)
+                    if (calSaved) Text("✓ Saved. Distances for this beacon are now more accurate.", color = Green)
+                    else Button(onClick = {
+                        val id = devices.firstOrNull { it.serial.equals(beacon.serial, ignoreCase = true) }?.id ?: beacon.id
+                        onSaveDb(beacon.copy(id = id, txPower = cal)) { ok -> calSaved = ok }
+                    }) { Text("Save calibration") }
+                }
+            }
+            calMessage?.let { Text(it, color = Danger, fontSize = 13.sp) }
+            if (!calibrating && r != null) OutlinedButton(onClick = { calSaved = false; calibration = null; calibrating = true }) {
+                Text(if (calibration == null) "Measure" else "Measure again")
+            }
+        }
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedButton(onClick = onAnother, modifier = Modifier.weight(1f).height(50.dp)) { Text("Set up another") }
+        Button(onClick = onFinish, modifier = Modifier.weight(1f).height(50.dp)) { Text("Done") }
+    }
+}
+
 // ───────────── Technician app ─────────────
 
 // Status data from the beacon's scan response (manufacturer ID 0xFFFF):
@@ -2266,6 +5596,8 @@ private fun TechnicianScreen(onSignOut: () -> Unit) {
     var detailsId by remember { mutableStateOf<Long?>(null) }
     var formBeacon by remember { mutableStateOf<TechBeacon?>(null) }
     var formKey by remember { mutableStateOf(0) }
+    var manualForm by remember { mutableStateOf(false) }
+    var wizardPreset by remember { mutableStateOf<TechBeacon?>(null) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -2348,6 +5680,7 @@ private fun TechnicianScreen(onSignOut: () -> Unit) {
                 val response = technicianRequest("/technician/beacons", token, updated.toSaveBody(loc))
                 if (!response.optBoolean("saved", false)) throw LoginRejected("The server did not confirm the save.")
                 config = technicianRequest("/technician/config?location_id=$loc", token)
+                AppCache.clear()
                 ok = true
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { snackbar.showSnackbar(e.message ?: "Save failed. Check the connection.") }
@@ -2370,7 +5703,7 @@ private fun TechnicianScreen(onSignOut: () -> Unit) {
                         NavigationBarItem(
                             selected = tab == i,
                             onClick = {
-                                if (i == 1 && tab != 1) { formBeacon = null; formKey++ }
+                                if (i == 1 && tab != 1) { formBeacon = null; manualForm = false; wizardPreset = null; formKey++ }
                                 tab = i
                             },
                             icon = { Icon(icon, label) },
@@ -2397,8 +5730,19 @@ private fun TechnicianScreen(onSignOut: () -> Unit) {
                         onOpen = { detailsId = it.id }
                     )
                     tab == 1 -> key(formKey) {
-                        TechBeaconForm(formBeacon, devices, floors, nodes, locationUuid) { beacon, done ->
-                            save(beacon, if (beacon.id > 0) "Saved ${beacon.label}" else "${beacon.label} added", done)
+                        if (formBeacon == null && !manualForm) {
+                            BluetoothSetupWizard(
+                                locationUuid, floors, devices, wizardPreset,
+                                onSaveDb = { beacon, done ->
+                                    save(beacon, if (beacon.id > 0) "Saved ${beacon.label}" else "${beacon.label} added", done)
+                                },
+                                onManual = { manualForm = true },
+                                onClose = { wizardPreset = null; formKey++; tab = 0 }
+                            )
+                        } else {
+                            TechBeaconForm(formBeacon, devices, floors, nodes, locationUuid) { beacon, done ->
+                                save(beacon, if (beacon.id > 0) "Saved ${beacon.label}" else "${beacon.label} added", done)
+                            }
                         }
                     }
                     else -> TechAccountTab(locationName, error == null, onSignOut)
@@ -2417,7 +5761,8 @@ private fun TechnicianScreen(onSignOut: () -> Unit) {
                     details, live[details.id], telemetry[details.id], controller.scanning, floorName(details.floorId),
                     onRename = { name -> save(details.copy(label = name), "Renamed to $name") },
                     onStatus = { s -> save(details.copy(status = s), "${details.label}: ${statusLabel(s)}") },
-                    onEditPlacement = { formBeacon = details; formKey++; detailsId = null; tab = 1 }
+                    onEditPlacement = { formBeacon = details; formKey++; detailsId = null; tab = 1 },
+                    onBluetooth = { wizardPreset = details; formBeacon = null; manualForm = false; formKey++; detailsId = null; tab = 1 }
                 )
             }
         }
@@ -2434,8 +5779,13 @@ private fun TechBeaconsTab(
     val q = query.trim()
     val online = devices.count { it.id in live }
     val attention = devices.count { needsAttention(it, live, telemetry[it.id], scanning) }
+    var nearestFirst by remember { mutableStateOf(true) }
+    fun metres(b: TechBeacon): Double? = live[b.id]?.let { corridorMetres(it.filtered, b.txPower) }
     val shown = devices.filter {
         q.isEmpty() || it.label.contains(q, true) || it.serial.contains(q, true) || it.minor.toString() == q
+    }.let { list ->
+        if (nearestFirst && scanning) list.sortedWith(compareBy<TechBeacon> { metres(it) ?: Double.MAX_VALUE }.thenBy { it.minor })
+        else list.sortedBy { it.minor }
     }
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -2480,6 +5830,13 @@ private fun TechBeaconsTab(
                 leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true, shape = RoundedCornerShape(14.dp)
             )
         }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = nearestFirst, onClick = { nearestFirst = true }, label = { Text("Nearest first") },
+                    enabled = scanning)
+                FilterChip(selected = !nearestFirst || !scanning, onClick = { nearestFirst = false }, label = { Text("By number") })
+            }
+        }
         if (devices.isEmpty()) item { Text("No beacons yet. Use “Add beacon” to register the first one.", color = Muted) }
         else if (shown.isEmpty()) item { Text("No beacon matches “$q”.", color = Muted) }
         items(shown, key = { it.id }) { d ->
@@ -2501,11 +5858,12 @@ private fun StatTile(label: String, value: String, color: Color, modifier: Modif
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun LiveChips(reading: LiveSignalReading?, t: BeaconTelemetry?, scanning: Boolean) {
+private fun LiveChips(reading: LiveSignalReading?, t: BeaconTelemetry?, scanning: Boolean, txPower: Int? = null) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         when {
             !scanning -> InfoChip("Live check off", Muted)
-            reading != null -> InfoChip("● Online · ${reading.filtered.toInt()} dBm", Green)
+            reading != null -> InfoChip("● Online · ${reading.filtered.toInt()} dBm" +
+                    (txPower?.let { " · ≈ ${corridorDistanceText(corridorMetres(reading.filtered, it))}" } ?: ""), Green)
             else -> InfoChip("○ Not heard", Danger)
         }
         if (t != null) {
@@ -2536,7 +5894,7 @@ private fun TechBeaconCard(d: TechBeacon, reading: LiveSignalReading?, t: Beacon
             }
             StatusPill(d.status)
         }
-        LiveChips(reading, t, scanning)
+        LiveChips(reading, t, scanning, d.txPower)
     }
 }
 
@@ -2557,7 +5915,8 @@ private fun InfoChip(text: String, color: Color) {
 @Composable
 private fun TechBeaconDetails(
     d: TechBeacon, reading: LiveSignalReading?, t: BeaconTelemetry?, scanning: Boolean, floor: String,
-    onRename: (String) -> Unit, onStatus: (String) -> Unit, onEditPlacement: () -> Unit
+    onRename: (String) -> Unit, onStatus: (String) -> Unit, onEditPlacement: () -> Unit,
+    onBluetooth: () -> Unit = {}
 ) {
     var name by remember(d.id, d.label) { mutableStateOf(d.label) }
     val clean = name.trim()
@@ -2606,10 +5965,13 @@ private fun TechBeaconDetails(
         SectionHeader("Device")
         DetailLine("Serial", d.serial)
         DetailLine("Beacon number (Minor)", d.minor.toString())
-        DetailLine("Position", "x ${d.x} m · y ${d.y} m")
+        DetailLine("Position", "x ${lengthField(d.x)} ${lengthUnit()} · y ${lengthField(d.y)} ${lengthUnit()}")
         DetailLine("Signal at 1 m", "${d.txPower} dBm")
         OutlinedButton(onClick = onEditPlacement, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(14.dp)) {
             Icon(Icons.Outlined.Edit, null); Spacer(Modifier.width(8.dp)); Text("Edit placement & calibration")
+        }
+        OutlinedButton(onClick = onBluetooth, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(14.dp)) {
+            Icon(Icons.Default.Bluetooth, null); Spacer(Modifier.width(8.dp)); Text("Reconfigure over Bluetooth")
         }
     }
 }
@@ -2647,8 +6009,8 @@ private fun TechBeaconForm(
     var floorId by remember { mutableStateOf(start?.floorId ?: floors.firstOrNull()?.getLong("id")) }
     var nodeId by remember { mutableStateOf(start?.nodeId) }
     var minor by remember { mutableStateOf(start?.minor?.toString() ?: "") }
-    var x by remember { mutableStateOf(start?.x?.toString() ?: "") }
-    var y by remember { mutableStateOf(start?.y?.toString() ?: "") }
+    var x by remember { mutableStateOf(start?.x?.let { lengthField(it) } ?: "") }
+    var y by remember { mutableStateOf(start?.y?.let { lengthField(it) } ?: "") }
     var txPower by remember { mutableStateOf(start?.txPower?.toString() ?: "-59") }
     var status by remember { mutableStateOf(start?.status ?: "ACTIVE") }
     var formError by remember { mutableStateOf<String?>(null) }
@@ -2672,7 +6034,7 @@ private fun TechBeaconForm(
         ) {
             Icon(Icons.Outlined.Info, null, tint = TechAccent, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(10.dp))
-            Text("Setting up over Bluetooth from the phone is coming next. For now, read the serial with STATUS in the serial monitor.",
+            Text("Manual mode: read the serial with STATUS in the serial monitor. The Bluetooth setup does this for you.",
                 color = Ink, fontSize = 13.sp)
         }
 
@@ -2691,8 +6053,8 @@ private fun TechBeaconForm(
             !saving
         ) { nodeId = it.toLongOrNull() }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TechField("X (m)", x, { x = it }, "0.0", KeyboardType.Decimal, Modifier.weight(1f))
-            TechField("Y (m)", y, { y = it }, "0.0", KeyboardType.Decimal, Modifier.weight(1f))
+            TechField("X (${lengthUnit()})", x, { x = it }, "0.0", KeyboardType.Decimal, Modifier.weight(1f))
+            TechField("Y (${lengthUnit()})", y, { y = it }, "0.0", KeyboardType.Decimal, Modifier.weight(1f))
         }
 
         SectionHeader("Calibration")
@@ -2709,15 +6071,15 @@ private fun TechBeaconForm(
 
         Button(
             onClick = {
-                val f = floorId; val m = minor.toIntOrNull(); val xx = x.trim().toDoubleOrNull()
-                val yy = y.trim().toDoubleOrNull(); val p = txPower.trim().toIntOrNull()
+                val f = floorId; val m = minor.toIntOrNull(); val xx = x.trim().toDoubleOrNull()?.let { fromDisplayLength(it) }
+                val yy = y.trim().toDoubleOrNull()?.let { fromDisplayLength(it) }; val p = txPower.trim().toIntOrNull()
                 formError = when {
                     label.trim().isEmpty() -> "Give the beacon a name."
                     serial.isEmpty() || serial.length > 32 -> "Enter the device serial (shown by STATUS in the serial monitor)."
                     f == null -> "Choose a floor."
                     m == null || m !in 0..65535 -> "Beacon number must be between 0 and 65535."
                     devices.any { it.floorId == f && it.minor == m && it.id != start?.id } -> "Beacon number $m is already used on this floor."
-                    xx == null || !xx.isFinite() || yy == null || !yy.isFinite() -> "Enter the X and Y position in metres."
+                    xx == null || !xx.isFinite() || yy == null || !yy.isFinite() -> "Enter the X and Y position in ${if (UnitPrefs.feet) "feet" else "metres"}."
                     p == null || p !in -100..-20 -> "Signal at 1 m must be between -100 and -20 dBm."
                     else -> null
                 }
@@ -2784,6 +6146,14 @@ private fun TechAccountTab(locationName: String, connected: Boolean, onSignOut: 
             Icon(Icons.Outlined.Storage, null); Spacer(Modifier.width(8.dp)); Text("Change server address")
         }
         if (showServer) ServerSettingsDialog { showServer = false }
+        val unitsContext = LocalContext.current
+        Surface(Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), color = Color.White, shadowElevation = 2.dp) {
+            SettingSwitch(Icons.Default.Straighten, "Use feet",
+                if (UnitPrefs.feet) "Positions and distances in feet" else "Positions and distances in metres", UnitPrefs.feet) {
+                UnitPrefs.update(unitsContext, it)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
         Button(
             onClick = onSignOut, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Danger)
@@ -3692,7 +7062,7 @@ private class BeaconTrendTracker {
             history.points.addLast(reading.seenAt to reading.filtered)
             history.samples = reading.samples
         }
-        while (history.points.size > 1 && reading.seenAt - history.points.peekFirst().first > 6_000L) history.points.removeFirst()
+        while (history.points.size > 1 && reading.seenAt - history.points.peekFirst()!!.first > 6_000L) history.points.removeFirst()
         val baseline = history.points.peekFirst() ?: return BeaconMovementTrend.COLLECTING
         if (reading.seenAt - baseline.first < 3_000L) return BeaconMovementTrend.COLLECTING
         val difference = reading.filtered - baseline.second
