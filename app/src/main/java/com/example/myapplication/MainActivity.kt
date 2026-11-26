@@ -106,6 +106,7 @@ class MainActivity : ComponentActivity() {
         AccessibilityPrefs.load(this)
         UnitPrefs.load(this)
         NavPrefs.load(this)
+        LiveRelay.load(this)
         TripStore.load(this)
         setContent { MaterialTheme(colorScheme = lightColorScheme(primary = Blue)) { AirportApp() } }
     }
@@ -122,6 +123,7 @@ private enum class PlaceType(val label: String, val icon: ImageVector, val color
 private data class AirportPlace(val name: String, val detail: String, val type: PlaceType)
 @Composable
 private fun AirportApp() {
+    LaunchedEffect(Unit) { LiveRelay.sendLoop() }
     var page by remember { mutableStateOf(if (BackendSession.token != null) Page.Restoring else Page.Welcome) }
     var registeredEmail by remember { mutableStateOf("") }
     var registrationNotice by remember { mutableStateOf("") }
@@ -968,6 +970,7 @@ private fun GuideScreen(dest: ServerDestination?, onBack: () -> Unit, onDone: ()
     var rerouting by remember { mutableStateOf(false) }
     var heard by remember { mutableStateOf(0) }
     var liveIds by remember { mutableStateOf(setOf<Long>()) }
+    var liveDist by remember { mutableStateOf(mapOf<Long, Double>()) }
     var walkedMetres by remember { mutableStateOf(0.0) }
 
     LaunchedEffect(controller, graph) {
@@ -1004,6 +1007,7 @@ private fun GuideScreen(dest: ServerDestination?, onBack: () -> Unit, onDone: ()
             }
             heard = readings.size
             liveIds = readings.map { it.first.id }.toSet()
+            liveDist = readings.associate { it.first.id to it.second }
             // 1) Steps × step length in the compass direction move you on the map (dead reckoning)
             val newSteps = (tracker.steps - lastSteps).coerceIn(0, 6)
             lastSteps = tracker.steps
@@ -1185,6 +1189,29 @@ private fun GuideScreen(dest: ServerDestination?, onBack: () -> Unit, onDone: ()
         GuideState.Arrived -> Icons.Default.CheckCircle
         GuideState.NoRoute -> Icons.Default.Close
         GuideState.Locating -> null
+    }
+
+    // Presenter mode: share the navigation exactly as this screen shows it
+    LaunchedEffect(liveDist, state, title, subtitle) {
+        if (!LiveRelay.enabled) return@LaunchedEffect
+        val snap = controller.snapshot()
+        val raw = beacons.mapNotNull { b -> snap[liveIdentity(b)]?.let { b.id to it.raw } }.toMap()
+        LiveRelay.publish(JSONObject().put("screen", "guide").put("floor_id", dest.floorId)
+            .put("beacons", liveBeaconsJson(beacons, liveDist, raw, controller.telemetrySnapshot()))
+            .putOrNull("position", pos?.let { JSONObject().put("x", it.first).put("y", it.second) })
+            .putOrNull("heading", tracker.heading).put("low_accuracy", tracker.lowAccuracy)
+            .putOrNull("map_heading", mapHeading).put("mirrored", mirrored)
+            .put("walking", tracker.walking).put("steps", tracker.steps)
+            .put("road", roadJson(
+                if (state == GuideState.Locating || state == GuideState.NoRoute) null else rel?.toFloat(),
+                if (state == GuideState.Arrived) null else distToTurn,
+                if (state == GuideState.Arrived) 0 else nextTurn?.let { if (it.second > 0) 1 else -1 } ?: 0,
+                roadItems, null))
+            .put("behind", org.json.JSONArray())
+            .put("nav", JSONObject().put("dest_id", dest.id).put("dest_kind", dest.kind).put("dest_name", dest.name)
+                .put("state", state.name).put("title", title).put("subtitle", subtitle)
+                .putOrNull("remaining", remaining).putOrNull("dist_to_turn", distToTurn)
+                .put("route", org.json.JSONArray(routeNodes.map { it.id }))))
     }
 
     // Vibrate + speak when the instruction really changes (stable for 0.7 s)
@@ -2934,6 +2961,119 @@ private fun RoadView(
     }
 }
 
+// ───────────── Presenter mode: share what this phone sees with the live web demo (/demo) ─────────────
+private object LiveRelay {
+    var enabled by mutableStateOf(false)
+        private set
+    var key by mutableStateOf("")
+        private set
+    var status by mutableStateOf<String?>(null)
+        private set
+    @Volatile private var latest: JSONObject? = null
+    @Volatile private var latestAt = 0L
+
+    private fun prefs(c: android.content.Context) = c.getSharedPreferences("live_relay", android.content.Context.MODE_PRIVATE)
+    fun load(c: android.content.Context) {
+        val p = prefs(c); enabled = p.getBoolean("enabled", false); key = p.getString("key", "") ?: ""
+    }
+    fun update(c: android.content.Context, enabled: Boolean? = null, key: String? = null) {
+        enabled?.let { this.enabled = it }; key?.let { this.key = it.trim() }
+        prefs(c).edit().putBoolean("enabled", this.enabled).putString("key", this.key).apply()
+        if (!this.enabled) status = null
+    }
+    fun publish(o: JSONObject) { latest = o; latestAt = android.os.SystemClock.elapsedRealtime() }
+
+    // Runs for the whole app: sends the latest snapshot once a second while Presenter mode is on
+    suspend fun sendLoop() {
+        while (true) {
+            delay(1000)
+            if (!enabled) continue
+            if (key.isBlank()) { status = "Enter the presenter key"; continue }
+            val o = latest
+            if (o == null || android.os.SystemClock.elapsedRealtime() - latestAt > 5000) {
+                status = "Open Home or start navigation to share"; continue
+            }
+            status = try { post(o); "Live · the audience sees this phone" }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { e.message ?: "Can't reach the server" }
+        }
+    }
+
+    private suspend fun post(o: JSONObject) = withContext(Dispatchers.IO) {
+        val c = URL("$BACKEND_URL/live/update").openConnection() as HttpURLConnection
+        try {
+            c.requestMethod = "POST"; c.doOutput = true
+            c.connectTimeout = 5000; c.readTimeout = 5000
+            c.setRequestProperty("Content-Type", "application/json")
+            c.setRequestProperty("X-Demo-Key", key)
+            c.outputStream.use { it.write(o.toString().toByteArray(Charsets.UTF_8)) }
+            when (c.responseCode) {
+                200, 204 -> Unit
+                401 -> throw IOException("Wrong presenter key")
+                404 -> throw IOException("Update the backend (live_demo.go)")
+                503 -> throw IOException("Set DEMO_KEY on the server")
+                else -> throw IOException("Server error ${c.responseCode}")
+            }
+        } finally { c.disconnect() }
+    }
+}
+
+private fun JSONObject.putOrNull(k: String, v: Any?): JSONObject =
+    put(k, when (v) { null -> JSONObject.NULL; is Double -> if (v.isFinite()) v else JSONObject.NULL
+        is Float -> if (v.isFinite()) v.toDouble() else JSONObject.NULL; else -> v })
+
+// Beacons this phone hears right now, with distance and the beacon's own health data
+private fun liveBeaconsJson(beacons: List<RegisteredBeacon>, dist: Map<Long, Double>, raw: Map<Long, Int>,
+                            tele: Map<LiveBeaconIdentity, BeaconTelemetry>): org.json.JSONArray =
+    org.json.JSONArray().also { arr ->
+        beacons.filter { it.id in dist }.forEach { b ->
+            val t = tele[liveIdentity(b)]
+            arr.put(JSONObject().put("id", b.id).put("minor", b.minor).put("label", b.label)
+                .putOrNull("d", dist[b.id]).putOrNull("rssi", raw[b.id])
+                .putOrNull("battery", t?.batteryPct).putOrNull("charging", t?.charging)
+                .putOrNull("temp", t?.tempC).putOrNull("fan", t?.fanOn))
+        }
+    }
+
+// The road exactly as this phone draws it
+private fun roadJson(arrow: Float?, turnAt: Double?, turnDir: Int, items: List<RoadSideItem>, nearestId: Long?): JSONObject =
+    JSONObject().putOrNull("arrow", arrow).putOrNull("turn_at", turnAt).put("turn_dir", turnDir)
+        .put("items", org.json.JSONArray().also { arr ->
+            items.forEach { i ->
+                val kind = when { i.side == 0 -> "dest"; i.id == nearestId -> "nearest"; i.live -> "live"; else -> "off" }
+                arr.put(JSONObject().put("label", i.label).put("badge", i.badge).put("s", i.s).put("side", i.side).put("kind", kind))
+            }
+        })
+
+@Composable
+private fun PresenterModeCard() {
+    val context = LocalContext.current
+    var keyText by remember { mutableStateOf(LiveRelay.key) }
+    Surface(Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), color = Color.White, shadowElevation = 2.dp) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.CastConnected, null, tint = Blue)
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Presenter mode", color = Ink, fontWeight = FontWeight.Medium)
+                    Text("Share this phone's beacons and directions live with the web demo", color = Muted, fontSize = 12.sp)
+                }
+                Switch(checked = LiveRelay.enabled, onCheckedChange = { LiveRelay.update(context, enabled = it, key = keyText) })
+            }
+            OutlinedTextField(
+                value = keyText, onValueChange = { keyText = it; LiveRelay.update(context, key = it) },
+                label = { Text("Presenter key") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation()
+            )
+            Text("Audience link: ${BACKEND_URL.removeSuffix("/")}/demo", color = Muted, fontSize = 12.sp)
+            LiveRelay.status?.let {
+                Text(it, color = if (it.startsWith("Live")) Green else Color(0xFFD97706), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+    }
+}
+
+
 // ───────────── Passenger: places & search ─────────────
 
 private enum class PlaceCategory(val label: String, val icon: ImageVector, val color: Color, val types: Set<String>) {
@@ -3336,6 +3476,23 @@ private fun HomeScreen(onCategory: (PlaceType) -> Unit, onSearch: () -> Unit, on
             }
             "${corridorDistanceText(d)} · $word"
         } else null
+    }
+
+    // Presenter mode: share what Home shows
+    LaunchedEffect(pins) {
+        if (!LiveRelay.enabled) return@LaunchedEffect
+        val raw = controller.snapshot().let { snap -> beacons.associate { b -> b.id to snap[liveIdentity(b)]?.raw } }
+            .filterValues { it != null }.mapValues { it.value!! }
+        LiveRelay.publish(JSONObject().put("screen", "home").putOrNull("floor_id", homeFloor)
+            .put("beacons", liveBeaconsJson(beacons, heard.associate { it.beacon.id to it.distance!! }, raw, controller.telemetrySnapshot()))
+            .putOrNull("position", homePos?.let { JSONObject().put("x", it.first).put("y", it.second) })
+            .putOrNull("heading", tracker.heading).put("low_accuracy", tracker.lowAccuracy)
+            .putOrNull("map_heading", mapHeading).put("mirrored", mapMirrored)
+            .put("walking", tracker.walking).put("steps", tracker.steps)
+            .putOrNull("nearest", nearest?.let { n -> JSONObject().put("label", n.beacon.label).putOrNull("d", n.distance).putOrNull("where", nearestWhere) })
+            .put("road", roadJson(roadArrow, null, 0, roadAhead, nearest?.beacon?.id))
+            .put("behind", org.json.JSONArray(roadBehind.map { it.label }))
+            .put("nav", JSONObject.NULL))
     }
 
     Column(Modifier.fillMaxSize().background(Color(0xFFF6F8FC)).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
@@ -3840,6 +3997,10 @@ private fun ProfileScreen(onBack: () -> Unit, onSignOut: () -> Unit) {
                     }
                 }
             }
+
+            // Live demo
+            SectionHeader("Live demo")
+            PresenterModeCard()
 
             // About
             SectionHeader("About")
@@ -4860,12 +5021,125 @@ private suspend fun technicianRequest(path: String, token: String, body: JSONObj
         val status = connection.responseCode
         val stream = if (status in 200..299) connection.inputStream else connection.errorStream
         val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-        if (status == 404) throw LoginRejected("Technician endpoints are not installed on the backend yet.")
+        if (status == 404 && text.isBlank() || status == 404 && text.startsWith("404 page not found"))
+            throw LoginRejected("This feature isn't installed on the backend yet. Update and restart the backend.")
         val json = runCatching { JSONObject(text) }.getOrElse { JSONObject() }
         if (status !in 200..299) throw LoginRejected(json.optString("error", "Request failed (HTTP $status)."))
         json
     } finally { connection.disconnect() }
 }
+// ───────────── Technician: a beacon can mark a place (shop, restaurant, gate, restroom…) ─────────────
+private val BEACON_PLACE_TYPES = listOf(
+    "SHOP" to "🛍️ Shop", "FOOD" to "☕ Restaurant / café", "GATE" to "✈️ Gate", "WC" to "🚻 Restroom",
+    "ELEVATOR" to "🛗 Elevator", "ESCALATOR" to "↗️ Escalator", "STAIRS" to "🪜 Stairs", "EXIT" to "🚪 Exit",
+    "ENTRANCE" to "🚪 Entrance", "INFORMATION" to "ℹ️ Information", "CHECK_IN" to "🧳 Check-in",
+    "BAGGAGE_CLAIM" to "🧳 Baggage claim", "ATM" to "🏧 ATM", "SECURITY" to "🛡️ Security", "OTHER" to "📍 Other"
+)
+private fun beaconPlaceLabel(type: String) = BEACON_PLACE_TYPES.firstOrNull { it.first == type }?.second ?: type
+
+private suspend fun beaconPlaceRequest(body: JSONObject?, beaconId: Long? = null): JSONObject {
+    val token = BackendSession.token ?: throw LoginRejected("Your session ended. Sign in again.")
+    val r = technicianRequest(if (body == null) "/technician/beacons/place?beacon_id=$beaconId" else "/technician/beacons/place", token, body)
+    if (body != null) AppCache.clear()           // Search must see the new place at once
+    return r
+}
+
+// After a beacon is moved, move the place it marks too (no-op if it marks no place)
+private suspend fun followBeaconPlace(beaconId: Long): String? {
+    if (beaconId <= 0) return null
+    val cur = beaconPlaceRequest(null, beaconId)
+    if (!cur.optBoolean("linked")) return null
+    beaconPlaceRequest(JSONObject().put("beacon_id", beaconId).put("type", cur.optString("type")).put("name", cur.optString("name")))
+    return "✓ ${cur.optString("name")} moved with the beacon"
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BeaconPlacePicker(type: String, onType: (String) -> Unit, name: String, onName: (String) -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        BEACON_PLACE_TYPES.forEach { (k, l) -> FilterChip(selected = type == k, onClick = { onType(k) }, label = { Text(l) }) }
+    }
+    TechField("Place name (what passengers search)", name, { if (it.length <= 150) onName(it) }, "e.g. Pull&Bear")
+}
+
+// On the beacon's page: shows the place it marks, and lets the technician create, change or remove it
+@Composable
+private fun BeaconPlaceCard(d: TechBeacon) {
+    val scope = rememberCoroutineScope()
+    var loaded by remember(d.id) { mutableStateOf(false) }
+    var linked by remember(d.id) { mutableStateOf<JSONObject?>(null) }
+    var editing by remember(d.id) { mutableStateOf(false) }
+    var type by remember(d.id) { mutableStateOf("SHOP") }
+    var name by remember(d.id) { mutableStateOf(d.label) }
+    var busy by remember(d.id) { mutableStateOf(false) }
+    var message by remember(d.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(d.id) {
+        try {
+            val r = beaconPlaceRequest(null, d.id)
+            linked = r.takeIf { it.optBoolean("linked") }
+            linked?.let { type = it.optString("type", "SHOP"); name = it.optString("name", d.label) }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { message = e.message }
+        loaded = true
+    }
+    fun send(body: JSONObject) {
+        busy = true; message = null
+        scope.launch {
+            try {
+                val r = beaconPlaceRequest(body)
+                linked = r.takeIf { it.optBoolean("linked") }
+                editing = false
+                message = if (linked != null) "✓ Passengers can now search \"${r.optString("name")}\"" else "✓ Place removed"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { message = e.message ?: "Couldn't save the place." }
+            busy = false
+        }
+    }
+    SectionHeader("Place")
+    Column(
+        Modifier.fillMaxWidth().shadow(1.dp, RoundedCornerShape(16.dp)).background(Color.White, RoundedCornerShape(16.dp)).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        val l = linked
+        when {
+            !loaded -> Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = TechAccent); Spacer(Modifier.width(8.dp))
+                Text("Checking…", color = Muted)
+            }
+            editing -> {
+                Text("Passengers will find this place in Search, and navigation will take them to this beacon.", color = Muted, fontSize = 13.sp)
+                BeaconPlacePicker(type, { type = it }, name, { name = it })
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { send(JSONObject().put("beacon_id", d.id).put("type", type).put("name", name.trim())) },
+                        enabled = !busy && name.isNotBlank(), shape = RoundedCornerShape(12.dp)) {
+                        if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White) else Text("Save place")
+                    }
+                    TextButton(onClick = { editing = false }) { Text("Cancel") }
+                }
+            }
+            l != null -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(l.optString("name"), fontWeight = FontWeight.SemiBold, color = Ink)
+                        Text("${beaconPlaceLabel(l.optString("type"))} · searchable", color = Muted, fontSize = 13.sp)
+                    }
+                    TextButton(onClick = { editing = true }) { Text("Change") }
+                }
+                TextButton(onClick = { send(JSONObject().put("beacon_id", d.id).put("remove", true)) }, enabled = !busy) {
+                    Text("Remove place (keep the beacon)", color = Danger)
+                }
+            }
+            else -> {
+                Text("This beacon doesn't mark a place yet, so passengers can't search for it.", color = Muted, fontSize = 13.sp)
+                OutlinedButton(onClick = { editing = true }, shape = RoundedCornerShape(12.dp)) {
+                    Icon(Icons.Default.AddLocationAlt, null); Spacer(Modifier.width(8.dp)); Text("Make this beacon a place")
+                }
+            }
+        }
+        message?.let { Text(it, color = if (it.startsWith("✓")) Green else Danger, fontSize = 13.sp) }
+    }
+}
+
 // ───────────── Technician: set up an ESP32 beacon over Bluetooth ─────────────
 // Talks to the firmware's provisioning service (ble_provisioning.cpp). The beacon is in
 // setup mode when it has no saved config, or when BOOT is pressed within 3 s of power-on.
@@ -5067,8 +5341,16 @@ private class BeaconSetupClient(context: android.content.Context) {
     private fun text(b: ByteArray) = String(b, Charsets.UTF_8).trim('\u0000', ' ', '\n', '\r')
     private fun u16(b: ByteArray) = if (b.size >= 2) ((b[0].toInt() and 255) shl 8) or (b[1].toInt() and 255) else 0
 
+    // The serial should be 12 hex characters (the chip's MAC). Older firmware sends raw bytes instead:
+    // turn those into hex so every board still gets a clean, unique serial.
+    private fun serialText(b: ByteArray): String {
+        val t = text(b)
+        return if (t.matches(Regex("[0-9A-Fa-f]{6,32}"))) t.uppercase()
+        else b.filter { it.toInt() != 0 }.joinToString("") { "%02X".format(it.toInt() and 255) }
+    }
+
     suspend fun readConfig(): BeaconCurrentConfig = BeaconCurrentConfig(
-        serial = text(read(ProvisioningUuids.SERIAL)),
+        serial = serialText(read(ProvisioningUuids.SERIAL)),
         uuid = text(read(ProvisioningUuids.MALL)),
         floorMajor = u16(read(ProvisioningUuids.FLOOR)),
         minor = u16(read(ProvisioningUuids.MINOR)),
@@ -5136,6 +5418,9 @@ private fun BluetoothSetupWizard(
     var y by remember { mutableStateOf("") }
     var txPower by remember { mutableStateOf("-59") }
     var status by remember { mutableStateOf("ACTIVE") }
+    var markPlace by remember { mutableStateOf(false) }
+    var placeType by remember { mutableStateOf("SHOP") }
+    var placeName by remember { mutableStateOf("") }
     var progress by remember { mutableStateOf(listOf<String>()) }
     var installed by remember { mutableStateOf<TechBeacon?>(null) }
     var installedMajor by remember { mutableStateOf(0) }
@@ -5215,10 +5500,23 @@ private fun BluetoothSetupWizard(
                 val saved = kotlinx.coroutines.CompletableDeferred<Boolean>()
                 onSaveDb(beacon) { ok -> saved.complete(ok) }
                 if (!saved.await()) throw IOException("The database didn't accept it (see the message at the bottom).")
-                progress = listOf("✓ Saved to the database", "Sending the settings to the beacon…")
+                var placeLine: String? = null
+                if (markPlace) {
+                    progress = listOf("✓ Saved to the database", "Creating the place…")
+                    placeLine = try {
+                        val pn = placeName.trim().ifBlank { beacon.label }
+                        beaconPlaceRequest(JSONObject().put("floor_id", beacon.floorId).put("minor", beacon.minor)
+                            .put("type", placeType).put("name", pn))
+                        "✓ \"$pn\" is now searchable"
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { "⚠ Place not created: ${e.message} (add it later from the beacon's page)" }
+                } else {
+                    placeLine = try { followBeaconPlace(beacon.id) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                }
+                progress = listOfNotNull("✓ Saved to the database", placeLine, "Sending the settings to the beacon…")
                 val reply = client.install(uuid, maj, beacon.minor, beacon.label, beacon.txPower)
                 if (reply.startsWith("ERR")) throw IOException("The beacon rejected the settings ($reply).")
-                progress = listOf("✓ Saved to the database", "✓ Settings sent", "The beacon is restarting…")
+                progress = listOfNotNull("✓ Saved to the database", placeLine, "✓ Settings sent", "The beacon is restarting…")
                 client.close()
                 installed = beacon
                 installedMajor = maj
@@ -5358,6 +5656,15 @@ private fun BluetoothSetupWizard(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     techStatuses.forEach { s -> FilterChip(selected = status == s, onClick = { status = s }, label = { Text(statusLabel(s)) }) }
                 }
+                SectionHeader("Place")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("This beacon marks a place", color = Ink, fontWeight = FontWeight.Medium)
+                        Text("A shop, restaurant, gate, restroom… that passengers can search and navigate to", color = Muted, fontSize = 12.sp)
+                    }
+                    Switch(checked = markPlace, onCheckedChange = { markPlace = it; if (it && placeName.isBlank()) placeName = label.trim() })
+                }
+                if (markPlace) BeaconPlacePicker(placeType, { placeType = it }, placeName, { placeName = it })
                 message?.let { Text(it, color = Danger) }
                 Button(onClick = { install() }, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(14.dp)) {
                     Icon(Icons.Default.Bluetooth, null); Spacer(Modifier.width(8.dp))
@@ -5689,6 +5996,23 @@ private fun TechnicianScreen(onSignOut: () -> Unit) {
         }
     }
 
+    fun delete(b: TechBeacon) {
+        val loc = locationId ?: return
+        scope.launch {
+            try {
+                val token = BackendSession.token ?: throw LoginRejected("Your session ended. Sign in again.")
+                val response = technicianRequest("/technician/beacons/delete", token,
+                    JSONObject().put("id", b.id).put("location_id", loc))
+                if (!response.optBoolean("deleted", false)) throw LoginRejected("The server did not confirm the delete.")
+                detailsId = null
+                config = technicianRequest("/technician/config?location_id=$loc", token)
+                AppCache.clear()
+                snackbar.showSnackbar("${b.label.ifBlank { "Beacon ${b.minor}" }} deleted")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { snackbar.showSnackbar(e.message ?: "Delete failed. Check the connection.") }
+        }
+    }
+
     MaterialTheme(colorScheme = lightColorScheme(primary = TechAccent, secondary = TechAccent)) {
         Scaffold(
             containerColor = Color(0xFFF7F8FB),
@@ -5762,7 +6086,8 @@ private fun TechnicianScreen(onSignOut: () -> Unit) {
                     onRename = { name -> save(details.copy(label = name), "Renamed to $name") },
                     onStatus = { s -> save(details.copy(status = s), "${details.label}: ${statusLabel(s)}") },
                     onEditPlacement = { formBeacon = details; formKey++; detailsId = null; tab = 1 },
-                    onBluetooth = { wizardPreset = details; formBeacon = null; manualForm = false; formKey++; detailsId = null; tab = 1 }
+                    onBluetooth = { wizardPreset = details; formBeacon = null; manualForm = false; formKey++; detailsId = null; tab = 1 },
+                    onDelete = { delete(details) }
                 )
             }
         }
@@ -5916,9 +6241,13 @@ private fun InfoChip(text: String, color: Color) {
 private fun TechBeaconDetails(
     d: TechBeacon, reading: LiveSignalReading?, t: BeaconTelemetry?, scanning: Boolean, floor: String,
     onRename: (String) -> Unit, onStatus: (String) -> Unit, onEditPlacement: () -> Unit,
-    onBluetooth: () -> Unit = {}
+    onBluetooth: () -> Unit = {},
+    onDelete: () -> Unit = {}
 ) {
     var name by remember(d.id, d.label) { mutableStateOf(d.label) }
+    var confirmDelete by remember(d.id) { mutableStateOf(false) }
+    var deleting by remember(d.id) { mutableStateOf(false) }
+    LaunchedEffect(deleting) { if (deleting) { delay(8000); deleting = false } }   // re-enable if the delete failed
     val clean = name.trim()
     val nameOk = clean.isNotEmpty() && clean.length <= 32 && clean != d.label
     Column(
@@ -5973,6 +6302,37 @@ private fun TechBeaconDetails(
         OutlinedButton(onClick = onBluetooth, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(14.dp)) {
             Icon(Icons.Default.Bluetooth, null); Spacer(Modifier.width(8.dp)); Text("Reconfigure over Bluetooth")
         }
+
+        BeaconPlaceCard(d)
+
+        SectionHeader("Danger zone")
+        OutlinedButton(
+            onClick = { confirmDelete = true }, enabled = !deleting,
+            modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = Danger),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Danger.copy(alpha = .6f))
+        ) {
+            if (deleting) CircularProgressIndicator(Modifier.size(18.dp), color = Danger, strokeWidth = 2.dp)
+            else { Icon(Icons.Default.Delete, null); Spacer(Modifier.width(8.dp)); Text("Delete beacon") }
+        }
+        Text("Tip: to take a beacon out of use for a while, set its status to Inactive instead.", color = Muted, fontSize = 12.sp)
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            icon = { Icon(Icons.Default.Delete, null, tint = Danger) },
+            title = { Text("Delete this beacon?") },
+            text = {
+                Text("${d.label.ifBlank { "Unnamed beacon" }} (beacon ${d.minor}, serial ${d.serial}) will be removed from the " +
+                        "database. Passengers will stop using it for navigation. This can't be undone.")
+            },
+            confirmButton = {
+                Button(onClick = { confirmDelete = false; deleting = true; onDelete() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Danger)) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
+        )
     }
 }
 
@@ -6016,6 +6376,11 @@ private fun TechBeaconForm(
     var formError by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
     var commands by remember { mutableStateOf<String?>(null) }
+    var markPlace by remember { mutableStateOf(false) }
+    var placeType by remember { mutableStateOf("SHOP") }
+    var placeName by remember { mutableStateOf("") }
+    var placeNote by remember { mutableStateOf<String?>(null) }
+    val formScope = rememberCoroutineScope()
 
     // Suggest the next free beacon number on the chosen floor
     LaunchedEffect(floorId) {
@@ -6067,7 +6432,22 @@ private fun TechBeaconForm(
             }
         }
 
+        if (editing) {
+            BeaconPlaceCard(start!!)
+        } else {
+            SectionHeader("Place")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("This beacon marks a place", color = Ink, fontWeight = FontWeight.Medium)
+                    Text("A shop, restaurant, gate, restroom… that passengers can search and navigate to", color = Muted, fontSize = 12.sp)
+                }
+                Switch(checked = markPlace, onCheckedChange = { markPlace = it; if (it && placeName.isBlank()) placeName = label.trim() })
+            }
+            if (markPlace) BeaconPlacePicker(placeType, { placeType = it }, placeName, { placeName = it })
+        }
+
         formError?.let { Text(it, color = Danger) }
+        placeNote?.let { Text(it, color = if (it.startsWith("✓")) Green else Danger, fontSize = 13.sp) }
 
         Button(
             onClick = {
@@ -6086,9 +6466,20 @@ private fun TechBeaconForm(
                 if (formError != null) return@Button
                 val beacon = TechBeacon(start?.id ?: 0, serial, label.trim(), f!!, nodeId, m!!, xx!!, yy!!, p!!, status)
                 val major = floors.firstOrNull { it.getLong("id") == f }?.getInt("major")
-                saving = true; commands = null
+                saving = true; commands = null; placeNote = null
                 onSave(beacon) { ok ->
                     saving = false
+                    if (ok) formScope.launch {
+                        placeNote = try {
+                            if (!editing && markPlace) {
+                                val pn = placeName.trim().ifBlank { beacon.label }
+                                beaconPlaceRequest(JSONObject().put("floor_id", beacon.floorId).put("minor", beacon.minor)
+                                    .put("type", placeType).put("name", pn))
+                                "✓ \"$pn\" is now searchable"
+                            } else if (editing) followBeaconPlace(beacon.id) else null
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { "⚠ Place not saved: ${e.message}" }
+                    }
                     if (ok && major != null && locationUuid != null) commands =
                         "SET_UUID $locationUuid\nSET_FLOOR $major\nSET_MINOR $m\nSET_LABEL ${beacon.label}\nSET_TXPOWER $p\nSAVE"
                 }
